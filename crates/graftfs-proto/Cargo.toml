@@ -18,3 +18,10 @@ tokio.workspace = true
 graft-core.workspace = true
 graft-multigroup.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "proto_bench"
+harness = false
+

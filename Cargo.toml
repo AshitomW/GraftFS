@@ -31,6 +31,7 @@ panic = "deny"
 bytes = "1.12.1"
 clap = { version = "4.6.6", features = ["derive"] }
 crc32fast = "1.5.2"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 parking_lot = "0.12.5"
 rand = "0.8.8"
 rand_chacha = "0.3.1"

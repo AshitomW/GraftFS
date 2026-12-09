@@ -102,4 +102,3 @@ impl From<std::io::Error> for FsError {
         Self::Io(err.to_string())
     }
 }
-

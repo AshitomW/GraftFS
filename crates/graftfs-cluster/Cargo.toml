@@ -26,3 +26,7 @@ tracing.workspace = true
 graft-blob.workspace = true
 graftfs-client.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "cluster_bench"
+harness = false
