@@ -1,0 +1,19 @@
+[package]
+name = "graftfs-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+graft-core.workspace = true
+graft-multigroup.workspace = true
+graftfs-proto.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+

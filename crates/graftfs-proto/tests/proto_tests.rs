@@ -1,0 +1,77 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+
+use bytes::Bytes;
+use graftfs_proto::codec::{lz4_compress_block, lz4_decompress_block};
+use graftfs_proto::{
+    ChunkWireRequest, Frame, FrameHeader, FsError, Opcode, StorageCodec, compress_adaptive,
+    decompress_with_codec, read_frame, write_frame,
+};
+
+#[tokio::test]
+async fn test_binary_frame_roundtrip_and_crc_validation() {
+    let req = ChunkWireRequest::Put {
+        expected_digest: Some([0x42; 32]),
+    };
+    let payload = Bytes::from(vec![0xAB; 128 * 1024]);
+    let frame = Frame::encode_typed(Opcode::ChunkPut, 777, &req, payload.clone()).unwrap();
+
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &frame).await.unwrap();
+
+    let mut cursor = std::io::Cursor::new(&buf);
+    let decoded = read_frame(&mut cursor).await.unwrap();
+    assert_eq!(decoded.header.opcode, Opcode::ChunkPut);
+    assert_eq!(decoded.header.req_id, 777);
+    assert_eq!(decoded.payload, payload);
+    let decoded_req: ChunkWireRequest = decoded.decode_meta().unwrap();
+    match decoded_req {
+        ChunkWireRequest::Put { expected_digest } => assert_eq!(expected_digest, Some([0x42; 32])),
+        other => panic!("unexpected req: {other:?}"),
+    }
+
+    // Corrupt a header byte -> must reject with Wire error.
+    let mut bad_hdr: [u8; 24] = buf[0..24].try_into().unwrap();
+    bad_hdr[12] ^= 0xFF;
+    let err = FrameHeader::from_bytes(&bad_hdr).unwrap_err();
+    assert!(matches!(err, FsError::Wire(_)));
+}
+
+#[test]
+fn test_adaptive_lz4_compression_roundtrip_and_bounds_safety() {
+    // Highly compressible payload -> selects Lz4.
+    let repeating = vec![b'A'; 65_536];
+    let (codec, encoded) = compress_adaptive(&repeating);
+    assert_eq!(codec, StorageCodec::Lz4);
+    assert!(encoded.len() < repeating.len() / 4);
+    let decoded = decompress_with_codec(codec, &encoded, repeating.len()).unwrap();
+    assert_eq!(decoded, repeating);
+
+    // Pseudo-random incompressible payload -> selects Raw.
+    let mut rng_buf = Vec::with_capacity(4096);
+    let mut x = 0x1234_5678u32;
+    for _ in 0..4096 {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        rng_buf.push((x >> 24) as u8);
+    }
+    let (codec2, encoded2) = compress_adaptive(&rng_buf);
+    assert_eq!(codec2, StorageCodec::Raw);
+    assert_eq!(
+        decompress_with_codec(codec2, &encoded2, rng_buf.len()).unwrap(),
+        rng_buf
+    );
+
+    // Mixed text-like repetitive pattern across boundary lengths.
+    for size in [0usize, 1, 5, 16, 63, 64, 512, 13_337] {
+        let data: Vec<u8> = (0..size).map(|i| ((i / 3) % 7) as u8).collect();
+        let comp = lz4_compress_block(&data);
+        let decomp = lz4_decompress_block(&comp, data.len()).unwrap();
+        assert_eq!(decomp, data);
+    }
+
+    // Malformed compressed input must return CorruptData, never panic.
+    let bad = vec![0xF0, 0xFF, 0xFF];
+    assert!(matches!(
+        lz4_decompress_block(&bad, 1024),
+        Err(FsError::CorruptData(_))
+    ));
+}

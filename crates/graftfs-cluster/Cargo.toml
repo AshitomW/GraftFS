@@ -1,0 +1,28 @@
+[package]
+name = "graftfs-cluster"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+graft-core.workspace = true
+graft-health.workspace = true
+graft-multigroup.workspace = true
+graft-node.workspace = true
+graftfs-chunk.workspace = true
+graftfs-meta.workspace = true
+graftfs-proto.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+graft-blob.workspace = true
+graftfs-client.workspace = true
+tempfile.workspace = true

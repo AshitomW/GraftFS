@@ -1,0 +1,24 @@
+[package]
+name = "graftfs-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+graft-core.workspace = true
+graft-node.workspace = true
+graftfs-chunk.workspace = true
+graftfs-client.workspace = true
+graftfs-cluster.workspace = true
+graftfs-meta.workspace = true
+graftfs-proto.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

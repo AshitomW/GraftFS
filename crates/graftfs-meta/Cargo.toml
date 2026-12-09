@@ -1,0 +1,19 @@
+[package]
+name = "graftfs-meta"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+graft-blob.workspace = true
+graft-multigroup.workspace = true
+graft-node.workspace = true
+graftfs-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
