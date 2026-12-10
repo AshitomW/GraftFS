@@ -6,10 +6,11 @@ use crate::transport::{ChunkTransport, MetadataTransport};
 use bytes::Bytes;
 use graft_multigroup::GroupId;
 use graftfs_proto::{
-    ChunkDigest, ChunkNodeId, ChunkNodeInfo, DEFAULT_CHUNK_SIZE, Dentry, ExtentWrite, FileKind,
-    FsError, FsResult, INLINE_THRESHOLD, Inode, InodeId, MetaCommand, MetaReadRequest,
+    ChunkDigest, ChunkNodeId, ChunkNodeInfo, DEFAULT_CHUNK_SIZE, Dentry, Extent, ExtentWrite,
+    FileKind, FsError, FsResult, INLINE_THRESHOLD, Inode, InodeId, MetaCommand, MetaReadRequest,
     MetaReadResponse, MetaResponse, MetaShardStats, ROOT_INODE, ReadMode, StorageCodec,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -362,6 +363,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
 
     /// Writes `data` to `path`, using inline storage for `<= 64 KiB` and parallel chunk fan-out above that.
     pub async fn write_file(&self, path: &str, data: &[u8]) -> FsResult<Inode> {
+        self.cache.invalidate_extents(path);
         let (parent, name) = self.resolve_parent(path).await?;
         let gid = self.group_for_ino(parent).await?;
 
@@ -382,6 +384,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                 MetaResponse::Inode(inode) => {
                     self.cache.put_dentry(parent, &name, inode.ino);
                     self.cache.put_inode(&inode);
+                    self.cache.invalidate_extents(path);
                     return Ok(inode);
                 }
                 other => {
@@ -497,6 +500,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             MetaResponse::Inode(updated) => {
                 self.cache.put_dentry(parent, &name, updated.ino);
                 self.cache.put_inode(&updated);
+                self.cache.invalidate_extents(path);
                 Ok(updated)
             }
             other => Err(FsError::Internal(format!(
@@ -564,31 +568,94 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         if path.split('/').all(|p| p.is_empty() || p == ".") {
             return Err(FsError::IsADirectory(path.to_string()));
         }
-        let (parent, name) = self.resolve_parent(path).await?;
-        let gid = self.group_for_ino(parent).await?;
-        let inode = self.lookup_child(parent, &name).await?;
-        if inode.kind == FileKind::Directory {
-            return Err(FsError::IsADirectory(path.to_string()));
-        }
 
-        let (meta_inode, extents) = match self
-            .read_query(
-                gid,
-                self.config.read_mode,
-                MetaReadRequest::GetExtents {
-                    ino: inode.ino,
-                    offset,
-                    len,
-                },
-            )
-            .await?
-        {
-            MetaReadResponse::FileExtents { inode, extents } => (inode, extents),
-            other => {
-                return Err(FsError::Internal(format!(
-                    "unexpected get_extents: {other:?}"
-                )));
+        let cache_enabled = !self.config.cache_ttl.is_zero();
+        let (gid, meta_inode, extents, replica_map): (
+            GroupId,
+            Inode,
+            Vec<Extent>,
+            HashMap<ChunkDigest, Vec<ChunkNodeId>>,
+        ) = if let Some(cached) = self.cache.get_file_extents(path) {
+            cached
+        } else {
+            let (fetch_offset, fetch_len) = if cache_enabled {
+                (0, u64::MAX)
+            } else {
+                (offset, len)
+            };
+            let root_gid = self.group_for_ino(ROOT_INODE).await?;
+            let fast = self
+                .read_query(
+                    root_gid,
+                    self.config.read_mode,
+                    MetaReadRequest::ResolveAndGetExtents {
+                        path: path.to_string(),
+                        offset: fetch_offset,
+                        len: fetch_len,
+                    },
+                )
+                .await;
+
+            let (gid, inode, extents, chunk_replicas) = match fast {
+                Ok(MetaReadResponse::FileExtents {
+                    inode,
+                    extents,
+                    chunk_replicas,
+                }) => (root_gid, inode, extents, chunk_replicas),
+                Ok(other) => {
+                    return Err(FsError::Internal(format!(
+                        "unexpected resolve_and_get_extents: {other:?}"
+                    )));
+                }
+                Err(FsError::NotFound(_)) | Err(FsError::GroupNotFound(_)) => {
+                    let (parent, name) = self.resolve_parent(path).await?;
+                    let gid = self.group_for_ino(parent).await?;
+                    let inode = self.lookup_child(parent, &name).await?;
+                    if inode.kind == FileKind::Directory {
+                        return Err(FsError::IsADirectory(path.to_string()));
+                    }
+                    match self
+                        .read_query(
+                            gid,
+                            self.config.read_mode,
+                            MetaReadRequest::GetExtents {
+                                ino: inode.ino,
+                                offset: fetch_offset,
+                                len: fetch_len,
+                            },
+                        )
+                        .await?
+                    {
+                        MetaReadResponse::FileExtents {
+                            inode,
+                            extents,
+                            chunk_replicas,
+                        } => (gid, inode, extents, chunk_replicas),
+                        other => {
+                            return Err(FsError::Internal(format!(
+                                "unexpected get_extents: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+
+            if inode.kind == FileKind::Directory {
+                return Err(FsError::IsADirectory(path.to_string()));
             }
+            let replica_map: HashMap<ChunkDigest, Vec<ChunkNodeId>> =
+                chunk_replicas.into_iter().collect();
+            if cache_enabled {
+                self.cache.put_file_extents(
+                    path,
+                    gid,
+                    inode.clone(),
+                    extents.clone(),
+                    replica_map.clone(),
+                );
+            }
+            (gid, inode, extents, replica_map)
         };
 
         if offset >= meta_inode.size || len == 0 {
@@ -603,7 +670,15 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             return Ok(inline[start..end].to_vec());
         }
 
-        let mut out = vec![0u8; total_len];
+        struct ReadSlice {
+            out_start: usize,
+            take_len: u64,
+            digest: ChunkDigest,
+            chunk_offset: u64,
+            replicas: Option<Vec<ChunkNodeId>>,
+        }
+
+        let mut slices = Vec::new();
         for ext in extents {
             let ext_start = ext.file_offset;
             let ext_end = ext.file_offset.saturating_add(ext.len);
@@ -612,52 +687,124 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             if read_end <= read_start {
                 continue;
             }
-
             let take_len = read_end - read_start;
-            let chunk_read_offset = ext.chunk_offset + (read_start - ext_start);
-            let chunk_bytes = self
-                .hedged_read_chunk(gid, ext.chunk_digest, chunk_read_offset, take_len)
-                .await?;
+            let chunk_offset = ext.chunk_offset + (read_start - ext_start);
+            let out_start = (read_start - offset) as usize;
+            let replicas = replica_map.get(&ext.chunk_digest).cloned();
+            slices.push(ReadSlice {
+                out_start,
+                take_len,
+                digest: ext.chunk_digest,
+                chunk_offset,
+                replicas,
+            });
+        }
 
-            if chunk_bytes.len() != take_len as usize {
+        let mut out = vec![0u8; total_len];
+        if slices.len() == 1 {
+            let slice = &slices[0];
+            let chunk_bytes = Self::hedged_read_chunk_static(
+                self.meta.clone(),
+                self.chunk.clone(),
+                self.config.read_mode,
+                self.config.hedge_delay,
+                gid,
+                slice.digest,
+                slice.chunk_offset,
+                slice.take_len,
+                slice.replicas.as_deref(),
+            )
+            .await?;
+            if chunk_bytes.len() != slice.take_len as usize {
                 return Err(FsError::CorruptData(format!(
-                    "short chunk slice {} != expected {take_len}",
-                    chunk_bytes.len()
+                    "short chunk slice {} != expected {}",
+                    chunk_bytes.len(),
+                    slice.take_len
                 )));
             }
-            let out_start = (read_start - offset) as usize;
+            out[slice.out_start..slice.out_start + chunk_bytes.len()].copy_from_slice(&chunk_bytes);
+            return Ok(out);
+        }
+
+        let sem = Arc::new(Semaphore::new(self.config.max_parallel_chunks));
+        let mut set = JoinSet::new();
+        for slice in slices {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| FsError::Internal(e.to_string()))?;
+            let meta = self.meta.clone();
+            let chunk = self.chunk.clone();
+            let read_mode = self.config.read_mode;
+            let hedge_delay = self.config.hedge_delay;
+            set.spawn(async move {
+                let _guard = permit;
+                let chunk_bytes = Self::hedged_read_chunk_static(
+                    meta,
+                    chunk,
+                    read_mode,
+                    hedge_delay,
+                    gid,
+                    slice.digest,
+                    slice.chunk_offset,
+                    slice.take_len,
+                    slice.replicas.as_deref(),
+                )
+                .await?;
+                if chunk_bytes.len() != slice.take_len as usize {
+                    return Err(FsError::CorruptData(format!(
+                        "short chunk slice {} != expected {}",
+                        chunk_bytes.len(),
+                        slice.take_len
+                    )));
+                }
+                Ok::<(usize, Bytes), FsError>((slice.out_start, chunk_bytes))
+            });
+        }
+
+        while let Some(res) = set.join_next().await {
+            let (out_start, chunk_bytes) = res.map_err(|e| FsError::Internal(e.to_string()))??;
             out[out_start..out_start + chunk_bytes.len()].copy_from_slice(&chunk_bytes);
         }
 
         Ok(out)
     }
 
-    async fn hedged_read_chunk(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    async fn hedged_read_chunk_static(
+        meta: Arc<M>,
+        chunk: Arc<C>,
+        read_mode: ReadMode,
+        hedge_delay: Duration,
         group_id: GroupId,
         digest: ChunkDigest,
         offset: u64,
         len: u64,
+        known_replicas: Option<&[ChunkNodeId]>,
     ) -> FsResult<Bytes> {
-        let replicas = match self
-            .read_query(
-                group_id,
-                self.config.read_mode,
-                MetaReadRequest::GetChunkMeta(digest),
-            )
-            .await?
+        let replicas = if let Some(reps) = known_replicas
+            && !reps.is_empty()
         {
-            MetaReadResponse::ChunkMeta(cm) => cm.replicas,
-            other => {
-                return Err(FsError::Internal(format!(
-                    "unexpected get_chunk_meta: {other:?}"
-                )));
+            reps.to_vec()
+        } else {
+            match meta
+                .send_read(group_id, read_mode, MetaReadRequest::GetChunkMeta(digest))
+                .await?
+            {
+                MetaReadResponse::ChunkMeta(cm) => cm.replicas,
+                MetaReadResponse::Err(e) => return Err(e),
+                other => {
+                    return Err(FsError::Internal(format!(
+                        "unexpected get_chunk_meta: {other:?}"
+                    )));
+                }
             }
         };
 
         let mut endpoints = Vec::with_capacity(replicas.len());
         for nid in replicas {
-            if let Ok(Some(addr)) = self.meta.resolve_chunk_node(nid).await {
+            if let Ok(Some(addr)) = meta.resolve_chunk_node(nid).await {
                 endpoints.push((nid, addr));
             }
         }
@@ -669,11 +816,9 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
 
         // Fast hedged race between first two replicas if available.
         let (p_id, p_addr) = endpoints[0];
-        let primary_fut = self
-            .chunk
-            .get_chunk(p_id, p_addr, digest, offset, Some(len));
+        let primary_fut = chunk.get_chunk(p_id, p_addr, digest, offset, Some(len));
 
-        if endpoints.len() >= 2 && !self.config.hedge_delay.is_zero() {
+        if endpoints.len() >= 2 && !hedge_delay.is_zero() {
             let (s_id, s_addr) = endpoints[1];
             tokio::pin!(primary_fut);
             tokio::select! {
@@ -682,8 +827,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                         return Ok(bytes);
                     }
                 }
-                _ = tokio::time::sleep(self.config.hedge_delay) => {
-                    let secondary_fut = self.chunk.get_chunk(s_id, s_addr, digest, offset, Some(len));
+                _ = tokio::time::sleep(hedge_delay) => {
+                    let secondary_fut = chunk.get_chunk(s_id, s_addr, digest, offset, Some(len));
                     tokio::pin!(secondary_fut);
                     tokio::select! {
                         r1 = &mut primary_fut => {
@@ -712,11 +857,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         // Sequential fallback across all remaining replicas.
         let mut last_err = FsError::InsufficientReplicas("all replicas failed".into());
         for &(nid, addr) in endpoints.iter().skip(1) {
-            match self
-                .chunk
-                .get_chunk(nid, addr, digest, offset, Some(len))
-                .await
-            {
+            match chunk.get_chunk(nid, addr, digest, offset, Some(len)).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => last_err = e,
             }
@@ -738,6 +879,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         )
         .await?;
         self.cache.invalidate_dentry(parent, &name);
+        self.cache.invalidate_extents(path);
         Ok(())
     }
 
@@ -754,11 +896,13 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         )
         .await?;
         self.cache.invalidate_dentry(parent, &name);
+        self.cache.invalidate_extents(path);
         Ok(())
     }
 
     /// Renames `src_path` to `dst_path`, automatically upgrading to 2PC when spanning shards.
     pub async fn rename(&self, src_path: &str, dst_path: &str) -> FsResult<()> {
+        self.meta.invalidate_shard_map();
         let (src_parent, src_name) = self.resolve_parent(src_path).await?;
         let (dst_parent, dst_name) = self.resolve_parent(dst_path).await?;
         let src_gid = self.group_for_ino(src_parent).await?;
@@ -766,6 +910,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
 
         self.cache.invalidate_dentry(src_parent, &src_name);
         self.cache.invalidate_dentry(dst_parent, &dst_name);
+        self.cache.clear_extents();
 
         if src_gid == dst_gid {
             self.write_cmd(
@@ -857,6 +1002,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             MetaResponse::Inode(inode) => {
                 self.cache.put_dentry(dst_parent, &dst_name, inode.ino);
                 self.cache.put_inode(&inode);
+                self.cache.invalidate_extents(dst_path);
                 Ok(inode)
             }
             other => Err(FsError::Internal(format!(
@@ -885,6 +1031,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             MetaResponse::Inode(inode) => {
                 self.cache.put_dentry(dst_parent, &dst_name, inode.ino);
                 self.cache.put_inode(&inode);
+                self.cache.invalidate_extents(dst_path);
                 Ok(inode)
             }
             other => Err(FsError::Internal(format!(

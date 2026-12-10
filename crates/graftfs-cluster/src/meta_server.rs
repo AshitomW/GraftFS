@@ -143,6 +143,10 @@ impl MetaRpcServer {
             MetaWireRequest::GetChunkNodes => {
                 MetaWireResponse::ChunkNodes(chunk_nodes.read().clone())
             }
+            MetaWireRequest::GetShardMap => {
+                let g = graft.lock().await;
+                MetaWireResponse::ShardMap(g.metadata_router().ranges().to_vec())
+            }
         };
 
         Frame::encode_typed(Opcode::MetaResp, req_id, &resp, Bytes::new())

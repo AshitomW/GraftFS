@@ -87,10 +87,20 @@ impl ContainerHeader {
 
 /// Encodes raw chunk bytes into a self-verifying container, returning `(digest, container_bytes)`.
 pub fn encode_chunk(raw_data: &[u8], subblock_size: usize) -> FsResult<(ChunkDigest, Vec<u8>)> {
+    let full_digest = compute_sha256(raw_data);
+    let bytes = encode_chunk_with_digest(raw_data, subblock_size, full_digest)?;
+    Ok((full_digest, bytes))
+}
+
+/// Encodes raw chunk bytes into a self-verifying container using a precomputed SHA-256 digest.
+pub fn encode_chunk_with_digest(
+    raw_data: &[u8],
+    subblock_size: usize,
+    full_digest: ChunkDigest,
+) -> FsResult<Vec<u8>> {
     let raw_len = u32::try_from(raw_data.len())
         .map_err(|_| FsError::InvalidArgument("chunk exceeds u32 length".into()))?;
     let sb_size = subblock_size.max(1024);
-    let full_digest = compute_sha256(raw_data);
     let (codec, payload) = compress_adaptive(raw_data);
 
     let block_count = if payload.is_empty() {
@@ -122,7 +132,7 @@ pub fn encode_chunk(raw_data: &[u8], subblock_size: usize) -> FsResult<(ChunkDig
     }
 
     out.extend_from_slice(&payload);
-    Ok((full_digest, out))
+    Ok(out)
 }
 
 fn read_header_and_index(

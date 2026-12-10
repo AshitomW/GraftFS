@@ -3,7 +3,7 @@
 use crate::codec::StorageCodec;
 use crate::error::FsError;
 use graft_core::NodeId;
-use graft_multigroup::GroupId;
+use graft_multigroup::{GroupId, RangeDescriptor};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
@@ -438,6 +438,15 @@ pub enum MetaReadRequest {
         /// Range byte length (`u64::MAX` for full file).
         len: u64,
     },
+    /// Resolve `path` and fetch file attributes, overlapping extents, and chunk replicas in 1 RTT.
+    ResolveAndGetExtents {
+        /// Normalized absolute path (e.g. `"/dir/file"`).
+        path: String,
+        /// Range start offset.
+        offset: u64,
+        /// Range byte length (`u64::MAX` for full file).
+        len: u64,
+    },
     /// Fetch chunk metadata by digest.
     GetChunkMeta(ChunkDigest),
     /// List chunks with fewer healthy replicas than `replication_factor`.
@@ -491,6 +500,8 @@ pub enum MetaReadResponse {
         inode: Inode,
         /// Overlapping extents ordered by `file_offset`.
         extents: Vec<Extent>,
+        /// Replica placements for each chunk referenced by `extents`.
+        chunk_replicas: Vec<(ChunkDigest, Vec<ChunkNodeId>)>,
     },
     /// Single chunk metadata record.
     ChunkMeta(ChunkMeta),
@@ -542,6 +553,8 @@ pub enum MetaWireRequest {
     },
     /// Query registered chunk nodes and their addresses.
     GetChunkNodes,
+    /// Query current metadata shard map for client-side caching.
+    GetShardMap,
 }
 
 /// Binary wire metadata header for metadata RPC responses.
@@ -555,6 +568,8 @@ pub enum MetaWireResponse {
     Placement(Vec<Vec<ChunkNodeInfo>>),
     /// Registered chunk nodes directory.
     ChunkNodes(Vec<ChunkNodeInfo>),
+    /// Metadata shard range descriptors.
+    ShardMap(Vec<RangeDescriptor>),
     /// Resolved group ID.
     Group(GroupId),
     /// Current leader hint.

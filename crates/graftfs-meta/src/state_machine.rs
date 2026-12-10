@@ -908,6 +908,33 @@ impl FsMetadataStateMachine {
         Ok(new_dir)
     }
 
+    fn build_file_extents(&self, inode: Inode, offset: u64, len: u64) -> MetaReadResponse {
+        let end = offset.saturating_add(len);
+        let extents: Vec<Extent> = self
+            .ks
+            .list_extents(inode.ino)
+            .into_iter()
+            .filter(|e| {
+                let e_end = e.file_offset.saturating_add(e.len);
+                e_end > offset && e.file_offset < end
+            })
+            .collect();
+        let mut seen = HashSet::with_capacity(extents.len());
+        let mut chunk_replicas = Vec::with_capacity(extents.len());
+        for ext in &extents {
+            if seen.insert(ext.chunk_digest)
+                && let Some(cm) = self.ks.get_chunk(&ext.chunk_digest)
+            {
+                chunk_replicas.push((ext.chunk_digest, cm.replicas));
+            }
+        }
+        MetaReadResponse::FileExtents {
+            inode,
+            extents,
+            chunk_replicas,
+        }
+    }
+
     /// Executes a read-only query against the current metadata state.
     pub fn query(&self, req: &MetaReadRequest) -> MetaReadResponse {
         match req {
@@ -959,17 +986,13 @@ impl FsMetadataStateMachine {
                 let Some(inode) = self.ks.get_inode(*ino) else {
                     return MetaReadResponse::Err(FsError::NotFound(format!("inode {ino}")));
                 };
-                let end = offset.saturating_add(*len);
-                let extents = self
-                    .ks
-                    .list_extents(*ino)
-                    .into_iter()
-                    .filter(|e| {
-                        let e_end = e.file_offset.saturating_add(e.len);
-                        e_end > *offset && e.file_offset < end
-                    })
-                    .collect();
-                MetaReadResponse::FileExtents { inode, extents }
+                self.build_file_extents(inode, *offset, *len)
+            }
+            MetaReadRequest::ResolveAndGetExtents { path, offset, len } => {
+                match self.resolve_path(path) {
+                    Ok(inode) => self.build_file_extents(inode, *offset, *len),
+                    Err(e) => MetaReadResponse::Err(e),
+                }
             }
             MetaReadRequest::GetChunkMeta(digest) => match self.ks.get_chunk(digest) {
                 Some(m) => MetaReadResponse::ChunkMeta(m),

@@ -2,6 +2,7 @@
 
 use crate::error::{FsError, FsResult};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Compression codec applied to a chunk container payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,15 +29,25 @@ impl TryFrom<u8> for StorageCodec {
 }
 
 /// Adaptively compresses `raw`, choosing `Lz4` only when it saves at least 15% space.
-pub fn compress_adaptive(raw: &[u8]) -> (StorageCodec, Vec<u8>) {
+///
+/// Uses zero-copy `Cow::Borrowed(raw)` whenever compression is skipped, and samples the
+/// first 4 KiB on buffers >= 16 KiB to avoid burning CPU on incompressible data.
+pub fn compress_adaptive(raw: &[u8]) -> (StorageCodec, Cow<'_, [u8]>) {
     if raw.len() < 64 {
-        return (StorageCodec::Raw, raw.to_vec());
+        return (StorageCodec::Raw, Cow::Borrowed(raw));
+    }
+    if raw.len() >= 16_384 {
+        let sample = &raw[..4096];
+        let sample_comp = lz4_compress_block(sample);
+        if sample_comp.len().saturating_mul(100) >= sample.len().saturating_mul(90) {
+            return (StorageCodec::Raw, Cow::Borrowed(raw));
+        }
     }
     let compressed = lz4_compress_block(raw);
     if compressed.len().saturating_mul(100) < raw.len().saturating_mul(85) {
-        (StorageCodec::Lz4, compressed)
+        (StorageCodec::Lz4, Cow::Owned(compressed))
     } else {
-        (StorageCodec::Raw, raw.to_vec())
+        (StorageCodec::Raw, Cow::Borrowed(raw))
     }
 }
 

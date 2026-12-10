@@ -1,6 +1,8 @@
 //! Sharded disk-backed chunk store with atomic writes, epoch-guarded GC, and bit-rot scrubbing.
 
-use crate::container::{encode_chunk, read_full_from_file, read_range_from_file, verify_full_file};
+use crate::container::{
+    encode_chunk_with_digest, read_full_from_file, read_range_from_file, verify_full_file,
+};
 use bytes::Bytes;
 use graft_blob::{compute_sha256, digest_to_hex, hex_to_digest};
 use graftfs_proto::{ChunkDigest, DEFAULT_SUBBLOCK_SIZE, FsError, FsResult};
@@ -29,6 +31,7 @@ pub struct DiskChunkStore {
     current_epoch: AtomicU64,
     touch_epochs: Mutex<HashMap<ChunkDigest, u64>>,
     capacity_bytes: u64,
+    used_bytes: AtomicU64,
 }
 
 impl DiskChunkStore {
@@ -43,12 +46,17 @@ impl DiskChunkStore {
         let quarantine_dir = root_buf.join("quarantine");
         fs::create_dir_all(&root_buf)?;
         fs::create_dir_all(&quarantine_dir)?;
+        let initial_used: u64 = scan_chunk_paths(&root_buf, &quarantine_dir)
+            .into_iter()
+            .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
         Ok(Self {
             root: root_buf,
             quarantine_dir,
             current_epoch: AtomicU64::new(1),
             touch_epochs: Mutex::new(HashMap::new()),
             capacity_bytes,
+            used_bytes: AtomicU64::new(initial_used),
         })
     }
 
@@ -62,14 +70,21 @@ impl DiskChunkStore {
         &self.root
     }
 
-    /// Estimates available free bytes against configured capacity.
+    /// Estimates available free bytes against configured capacity in O(1) time.
     pub fn free_bytes(&self) -> u64 {
-        let used: u64 = self
-            .list_chunk_paths()
-            .into_iter()
-            .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
-        self.capacity_bytes.saturating_sub(used)
+        self.capacity_bytes
+            .saturating_sub(self.used_bytes.load(Ordering::Relaxed))
+    }
+
+    fn sub_used_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
     fn chunk_path(&self, digest: &ChunkDigest) -> PathBuf {
@@ -102,8 +117,9 @@ impl DiskChunkStore {
             return Ok((computed, data.len() as u64));
         }
 
-        let (_, container_bytes) = encode_chunk(data, DEFAULT_SUBBLOCK_SIZE)?;
-        if container_bytes.len() as u64 > self.free_bytes() {
+        let container_bytes = encode_chunk_with_digest(data, DEFAULT_SUBBLOCK_SIZE, computed)?;
+        let container_len = container_bytes.len() as u64;
+        if container_len > self.free_bytes() {
             return Err(FsError::NoSpace("chunk store capacity exceeded".into()));
         }
 
@@ -122,10 +138,11 @@ impl DiskChunkStore {
                 .truncate(true)
                 .open(&tmp_path)?;
             file.write_all(&container_bytes)?;
-            file.sync_all()?;
+            file.sync_data()?;
         }
 
         fs::rename(&tmp_path, &final_path)?;
+        self.used_bytes.fetch_add(container_len, Ordering::Relaxed);
         if let Ok(dir_handle) = File::open(parent) {
             let _ = dir_handle.sync_all();
         }
@@ -180,7 +197,9 @@ impl DiskChunkStore {
             touches.remove(digest);
             return Ok(false);
         }
+        let removed_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         fs::remove_file(path)?;
+        self.sub_used_bytes(removed_len);
         touches.remove(digest);
         Ok(true)
     }
@@ -206,10 +225,13 @@ impl DiskChunkStore {
             if ok {
                 report.verified += 1;
             } else {
+                let removed_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let quarantine_path = self
                     .quarantine_dir
                     .join(format!("{}.corrupt", digest_to_hex(&digest)));
-                let _ = fs::rename(&path, quarantine_path);
+                if fs::rename(&path, quarantine_path).is_ok() {
+                    self.sub_used_bytes(removed_len);
+                }
                 report.corrupt_digests.push(digest);
             }
         }
@@ -217,37 +239,41 @@ impl DiskChunkStore {
     }
 
     fn list_chunk_paths(&self) -> Vec<(ChunkDigest, PathBuf)> {
-        let mut results = Vec::new();
-        let Ok(l1_entries) = fs::read_dir(&self.root) else {
-            return results;
+        scan_chunk_paths(&self.root, &self.quarantine_dir)
+    }
+}
+
+fn scan_chunk_paths(root: &Path, quarantine_dir: &Path) -> Vec<(ChunkDigest, PathBuf)> {
+    let mut results = Vec::new();
+    let Ok(l1_entries) = fs::read_dir(root) else {
+        return results;
+    };
+    for l1 in l1_entries.flatten() {
+        let p1 = l1.path();
+        if !p1.is_dir() || p1 == quarantine_dir {
+            continue;
+        }
+        let Ok(l2_entries) = fs::read_dir(&p1) else {
+            continue;
         };
-        for l1 in l1_entries.flatten() {
-            let p1 = l1.path();
-            if !p1.is_dir() || p1 == self.quarantine_dir {
+        for l2 in l2_entries.flatten() {
+            let p2 = l2.path();
+            if !p2.is_dir() {
                 continue;
             }
-            let Ok(l2_entries) = fs::read_dir(&p1) else {
+            let Ok(files) = fs::read_dir(&p2) else {
                 continue;
             };
-            for l2 in l2_entries.flatten() {
-                let p2 = l2.path();
-                if !p2.is_dir() {
-                    continue;
-                }
-                let Ok(files) = fs::read_dir(&p2) else {
-                    continue;
-                };
-                for entry in files.flatten() {
-                    let fname = entry.file_name();
-                    let s = fname.to_string_lossy();
-                    if let Some(hex) = s.strip_suffix(".chk")
-                        && let Some(digest) = hex_to_digest(hex)
-                    {
-                        results.push((digest, entry.path()));
-                    }
+            for entry in files.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if let Some(hex) = s.strip_suffix(".chk")
+                    && let Some(digest) = hex_to_digest(hex)
+                {
+                    results.push((digest, entry.path()));
                 }
             }
         }
-        results
     }
+    results
 }

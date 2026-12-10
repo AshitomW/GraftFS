@@ -2,21 +2,22 @@
 
 use bytes::Bytes;
 use graft_core::NodeId;
-use graft_multigroup::GroupId;
+use graft_multigroup::{GroupId, MetadataRouter};
 use graftfs_proto::{
     ChunkDigest, ChunkNodeId, ChunkNodeInfo, ChunkWireRequest, ChunkWireResponse, Frame, FsError,
     FsResult, MetaCommand, MetaReadRequest, MetaReadResponse, MetaResponse, MetaWireRequest,
     MetaWireResponse, Opcode, ReadMode, read_frame, write_frame,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+
+const MAX_IDLE_PER_ADDR: usize = 16;
+const SHARD_MAP_TTL: Duration = Duration::from_secs(2);
 
 /// Metadata transport abstraction (implemented by both real TCP and deterministic simulation).
 pub trait MetadataTransport: Send + Sync {
@@ -50,6 +51,9 @@ pub trait MetadataTransport: Send + Sync {
         &self,
         node_id: ChunkNodeId,
     ) -> impl Future<Output = FsResult<Option<SocketAddr>>> + Send;
+
+    /// Invalidates any client-side cached shard routing map.
+    fn invalidate_shard_map(&self) {}
 }
 
 /// Data-plane chunk transport abstraction (implemented by both real TCP and deterministic simulation).
@@ -84,16 +88,16 @@ pub trait ChunkTransport: Send + Sync {
     ) -> impl Future<Output = FsResult<bool>> + Send;
 }
 
-/// Reusable connection-pooled binary RPC client helper.
+/// Multi-connection idle TCP RPC pool (no locks held across async I/O).
 struct RpcPool {
-    conns: Mutex<HashMap<SocketAddr, Arc<Mutex<Option<TcpStream>>>>>,
+    idle: Mutex<HashMap<SocketAddr, Vec<TcpStream>>>,
     req_seq: AtomicU64,
 }
 
 impl RpcPool {
     fn new() -> Self {
         Self {
-            conns: Mutex::new(HashMap::new()),
+            idle: Mutex::new(HashMap::new()),
             req_seq: AtomicU64::new(1),
         }
     }
@@ -102,47 +106,48 @@ impl RpcPool {
         self.req_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn get_slot(&self, addr: SocketAddr) -> Arc<Mutex<Option<TcpStream>>> {
-        let mut guard = self.conns.lock().await;
-        guard
-            .entry(addr)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
+    async fn take_conn(&self, addr: SocketAddr) -> FsResult<TcpStream> {
+        let pooled = self.idle.lock().get_mut(&addr).and_then(Vec::pop);
+        if let Some(stream) = pooled {
+            return Ok(stream);
+        }
+        let s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .map_err(|_| FsError::Timeout(format!("connect {addr}")))??;
+        let _ = s.set_nodelay(true);
+        Ok(s)
+    }
+
+    fn put_conn(&self, addr: SocketAddr, stream: TcpStream) {
+        let mut guard = self.idle.lock();
+        let pool = guard.entry(addr).or_default();
+        if pool.len() < MAX_IDLE_PER_ADDR {
+            pool.push(stream);
+        }
     }
 
     async fn call(&self, addr: SocketAddr, frame: &Frame) -> FsResult<Frame> {
-        let slot = self.get_slot(addr).await;
-        let mut conn = slot.lock().await;
-
         for attempt in 0..2 {
-            if conn.is_none() {
-                let s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| FsError::Timeout(format!("connect {addr}")))??;
-                let _ = s.set_nodelay(true);
-                *conn = Some(s);
-            }
+            let mut stream = self.take_conn(addr).await?;
+            let res = tokio::time::timeout(Duration::from_secs(10), async {
+                write_frame(&mut stream, frame).await?;
+                read_frame(&mut stream).await
+            })
+            .await;
 
-            if let Some(stream) = conn.as_mut() {
-                let res = tokio::time::timeout(Duration::from_secs(10), async {
-                    write_frame(stream, frame).await?;
-                    read_frame(stream).await
-                })
-                .await;
-
-                match res {
-                    Ok(Ok(reply)) => return Ok(reply),
-                    Ok(Err(e)) => {
-                        *conn = None;
-                        if attempt == 1 {
-                            return Err(e);
-                        }
+            match res {
+                Ok(Ok(reply)) => {
+                    self.put_conn(addr, stream);
+                    return Ok(reply);
+                }
+                Ok(Err(e)) => {
+                    if attempt == 1 {
+                        return Err(e);
                     }
-                    Err(_) => {
-                        *conn = None;
-                        if attempt == 1 {
-                            return Err(FsError::Timeout(format!("rpc timeout {addr}")));
-                        }
+                }
+                Err(_) => {
+                    if attempt == 1 {
+                        return Err(FsError::Timeout(format!("rpc timeout {addr}")));
                     }
                 }
             }
@@ -157,6 +162,7 @@ pub struct TcpMetaTransport {
     endpoints: Vec<SocketAddr>,
     cached_leader: RwLock<Option<SocketAddr>>,
     chunk_addrs: RwLock<HashMap<ChunkNodeId, SocketAddr>>,
+    shard_map: RwLock<Option<(MetadataRouter, Instant)>>,
     pool: RpcPool,
 }
 
@@ -174,6 +180,7 @@ impl TcpMetaTransport {
             endpoints,
             cached_leader: RwLock::new(None),
             chunk_addrs: RwLock::new(HashMap::new()),
+            shard_map: RwLock::new(None),
             pool: RpcPool::new(),
         }
     }
@@ -339,19 +346,43 @@ impl MetadataTransport for TcpMetaTransport {
         }
     }
 
+    fn invalidate_shard_map(&self) {
+        *self.shard_map.write() = None;
+    }
+
     async fn resolve_group(&self, key: &[u8]) -> FsResult<GroupId> {
+        if let Some((router, fetched_at)) = &*self.shard_map.read()
+            && fetched_at.elapsed() <= SHARD_MAP_TTL
+        {
+            return Ok(router.find_group(key).unwrap_or(1));
+        }
+
         let resp = self
-            .call_with_redirect(
-                Opcode::MetaRead,
-                &MetaWireRequest::ResolveGroup { key: key.to_vec() },
-            )
+            .call_with_redirect(Opcode::MetaRead, &MetaWireRequest::GetShardMap)
             .await?;
         match resp {
-            MetaWireResponse::Group(gid) => Ok(gid),
+            MetaWireResponse::ShardMap(ranges) => {
+                let router = MetadataRouter::from_ranges(ranges);
+                let gid = router.find_group(key).unwrap_or(1);
+                *self.shard_map.write() = Some((router, Instant::now()));
+                Ok(gid)
+            }
             MetaWireResponse::Err(e) => Err(e),
-            other => Err(FsError::Wire(format!(
-                "unexpected group response: {other:?}"
-            ))),
+            _ => {
+                let fallback = self
+                    .call_with_redirect(
+                        Opcode::MetaRead,
+                        &MetaWireRequest::ResolveGroup { key: key.to_vec() },
+                    )
+                    .await?;
+                match fallback {
+                    MetaWireResponse::Group(gid) => Ok(gid),
+                    MetaWireResponse::Err(e) => Err(e),
+                    other => Err(FsError::Wire(format!(
+                        "unexpected group response: {other:?}"
+                    ))),
+                }
+            }
         }
     }
 

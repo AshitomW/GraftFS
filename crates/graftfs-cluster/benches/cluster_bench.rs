@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 struct BenchCluster {
     _tmp: tempfile::TempDir,
@@ -182,6 +183,36 @@ async fn main() {
     }
     report_stats("inline_write_4k_quorum", &mut w_lats, t0.elapsed(), 4096);
 
+    // 1b. Concurrent small inline writes (32 tasks x 10 = 320 quorum writes) exercising Raft group commit.
+    let shared_client = Arc::new(cluster.client(ReadMode::Linearizable, Duration::ZERO));
+    let mut conc_lats = Vec::with_capacity(320);
+    let mut set = JoinSet::new();
+    let t0 = Instant::now();
+    for task_id in 0..32 {
+        let c = shared_client.clone();
+        let payload = small_4k.clone();
+        set.spawn(async move {
+            let mut local = Vec::with_capacity(10);
+            for j in 0..10 {
+                let s = Instant::now();
+                c.write_file(&format!("/bench/conc_{task_id}_{j}"), &payload)
+                    .await
+                    .unwrap();
+                local.push(s.elapsed());
+            }
+            local
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        conc_lats.extend(res.unwrap());
+    }
+    report_stats(
+        "inline_write_4k_concurrent_32",
+        &mut conc_lats,
+        t0.elapsed(),
+        4096,
+    );
+
     // 2. Linearizable uncached reads (4 KiB x 300).
     let mut r_lats = Vec::with_capacity(300);
     let t0 = Instant::now();
@@ -278,6 +309,32 @@ async fn main() {
     report_stats(
         "subblock_random_read_4k_in_16mib",
         &mut sb_lats,
+        t0.elapsed(),
+        4096,
+    );
+
+    // 6b. Warm-cache random sub-block 4 KiB reads inside 16 MiB file (x 300).
+    let cached_client = cluster.client(ReadMode::Linearizable, Duration::from_secs(2));
+    let warm = cached_client
+        .read_range("/bench/big_0.bin", 0, 4096)
+        .await
+        .unwrap();
+    assert_eq!(warm.len(), 4096);
+    let mut cached_sb_lats = Vec::with_capacity(300);
+    let t0 = Instant::now();
+    for i in 0..300u64 {
+        let off = ((i * 151_337) % (15 * 1024 * 1024)) & !4095;
+        let s = Instant::now();
+        let slice = cached_client
+            .read_range("/bench/big_0.bin", off, 4096)
+            .await
+            .unwrap();
+        assert_eq!(slice.len(), 4096);
+        cached_sb_lats.push(s.elapsed());
+    }
+    report_stats(
+        "subblock_random_read_4k_cached_meta",
+        &mut cached_sb_lats,
         t0.elapsed(),
         4096,
     );

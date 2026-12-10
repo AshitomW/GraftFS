@@ -1,15 +1,36 @@
 //! TTL-bounded metadata lookup and inode cache with explicit mutation invalidation.
 
-use graftfs_proto::{Inode, InodeId};
+use graft_multigroup::GroupId;
+use graftfs_proto::{ChunkDigest, ChunkNodeId, Extent, Inode, InodeId};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Client-side cache for `(parent_ino, name) -> child_ino` and `ino -> Inode`.
+type CachedFileExtents = (
+    GroupId,
+    Inode,
+    Vec<Extent>,
+    HashMap<ChunkDigest, Vec<ChunkNodeId>>,
+);
+
+fn normalize_path(path: &str) -> String {
+    let mut out = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Client-side cache for `(parent_ino, name) -> child_ino`, `ino -> Inode`, and file extents.
 pub struct MetadataCache {
     ttl: Duration,
     dentries: RwLock<HashMap<(InodeId, String), (InodeId, Instant)>>,
     inodes: RwLock<HashMap<InodeId, (Inode, Instant)>>,
+    extents: RwLock<HashMap<String, (CachedFileExtents, Instant)>>,
 }
 
 impl MetadataCache {
@@ -19,6 +40,7 @@ impl MetadataCache {
             ttl,
             dentries: RwLock::new(HashMap::new()),
             inodes: RwLock::new(HashMap::new()),
+            extents: RwLock::new(HashMap::new()),
         }
     }
 
@@ -78,9 +100,54 @@ impl MetadataCache {
         self.inodes.write().remove(&ino);
     }
 
+    /// Retrieves cached `(group_id, inode, extents, chunk_replicas)` for `path` if unexpired.
+    pub fn get_file_extents(&self, path: &str) -> Option<CachedFileExtents> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let key = normalize_path(path);
+        let guard = self.extents.read();
+        let (entry, inserted) = guard.get(&key)?;
+        if inserted.elapsed() <= self.ttl {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Caches resolved `(group_id, inode, extents, chunk_replicas)` for `path`.
+    pub fn put_file_extents(
+        &self,
+        path: &str,
+        gid: GroupId,
+        inode: Inode,
+        extents: Vec<Extent>,
+        replicas: HashMap<ChunkDigest, Vec<ChunkNodeId>>,
+    ) {
+        if !self.ttl.is_zero() {
+            let key = normalize_path(path);
+            self.extents
+                .write()
+                .insert(key, ((gid, inode, extents, replicas), Instant::now()));
+        }
+    }
+
+    /// Invalidates cached extents for `path`.
+    pub fn invalidate_extents(&self, path: &str) {
+        if !self.ttl.is_zero() {
+            self.extents.write().remove(&normalize_path(path));
+        }
+    }
+
+    /// Clears all cached file extents.
+    pub fn clear_extents(&self) {
+        self.extents.write().clear();
+    }
+
     /// Clears all cached entries.
     pub fn clear(&self) {
         self.dentries.write().clear();
         self.inodes.write().clear();
+        self.extents.write().clear();
     }
 }
