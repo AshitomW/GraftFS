@@ -68,6 +68,18 @@ fn test_adaptive_lz4_compression_roundtrip_and_bounds_safety() {
         assert_eq!(decomp, data);
     }
 
+    // Overlapping LZ4 match offsets (periods 1, 2, 3, 5, 7, 16) + mixed compressible/random tail.
+    for period in [1usize, 2, 3, 5, 7, 16] {
+        let mut pat = Vec::with_capacity(4096);
+        for i in 0..4000 {
+            pat.push(((i % period) as u8).wrapping_mul(37).wrapping_add(11));
+        }
+        pat.extend_from_slice(&rng_buf[..96]);
+        let comp = lz4_compress_block(&pat);
+        let decomp = lz4_decompress_block(&comp, pat.len()).unwrap();
+        assert_eq!(decomp, pat, "mismatch for overlapping period {period}");
+    }
+
     // Malformed compressed input must return CorruptData, never panic.
     let bad = vec![0xF0, 0xFF, 0xFF];
     assert!(matches!(

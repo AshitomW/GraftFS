@@ -30,3 +30,11 @@ tempfile.workspace = true
 [[bench]]
 name = "cluster_bench"
 harness = false
+
+[[bench]]
+name = "characterization_bench"
+harness = false
+
+[[bench]]
+name = "soak_bench"
+harness = false

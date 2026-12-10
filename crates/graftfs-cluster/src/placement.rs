@@ -65,11 +65,8 @@ impl PlacementStrategy for HealthAwarePlacement {
             .cloned()
             .collect();
 
-        eligible.sort_by(|a, b| {
-            Self::score(b)
-                .total_cmp(&Self::score(a))
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
+        // Preserve caller rotation/order on equal composite scores via stable sort.
+        eligible.sort_by(|a, b| Self::score(b).total_cmp(&Self::score(a)));
 
         if eligible.len() < replication_factor {
             return Err(FsError::InsufficientReplicas(format!(

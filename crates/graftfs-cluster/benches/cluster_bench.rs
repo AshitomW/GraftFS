@@ -252,17 +252,21 @@ async fn main() {
         4096,
     );
 
-    // 4. Large streaming write (16 MiB across 4 x 4 MiB chunks, 3x replicated).
+    // 4. Large streaming write (16 MiB x 20 across 4 x 4 MiB distinct non-deduped chunks, 3x replicated).
     let mut big_16m = vec![0u8; 16 * 1024 * 1024];
     for (i, b) in big_16m.iter_mut().enumerate() {
         *b = ((i * 13 + (i >> 11)) & 0xFF) as u8;
     }
-    let mut bw_lats = Vec::with_capacity(3);
+    let mut bw_lats = Vec::with_capacity(20);
     let t0 = Instant::now();
-    for i in 0..3 {
+    for i in 0..20usize {
+        for c in 0..4 {
+            let off = c * 4 * 1024 * 1024;
+            big_16m[off..off + 8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+        }
         let s = Instant::now();
         client
-            .write_file(&format!("/bench/big_{i}.bin"), &big_16m)
+            .write_file(&format!("/bench/big_{}.bin", i % 4), &big_16m)
             .await
             .unwrap();
         bw_lats.push(s.elapsed());
@@ -274,13 +278,13 @@ async fn main() {
         big_16m.len(),
     );
 
-    // 5. Large streaming read (16 MiB x 3).
-    let mut br_lats = Vec::with_capacity(3);
+    // 5. Large streaming read (16 MiB x 20).
+    let mut br_lats = Vec::with_capacity(20);
     let t0 = Instant::now();
-    for i in 0..3 {
+    for i in 0..20usize {
         let s = Instant::now();
         let out = client
-            .read_file(&format!("/bench/big_{i}.bin"))
+            .read_file(&format!("/bench/big_{}.bin", i % 4))
             .await
             .unwrap();
         assert_eq!(out.len(), big_16m.len());

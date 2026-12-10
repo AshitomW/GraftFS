@@ -271,9 +271,18 @@ pub fn lz4_decompress_block(src: &[u8], expected_raw_len: usize) -> FsResult<Vec
         }
 
         let match_start = out.len() - offset;
-        for i in 0..match_len {
-            let byte = out[match_start + i];
-            out.push(byte);
+        if offset >= match_len {
+            out.extend_from_within(match_start..match_start + match_len);
+        } else {
+            let mut remaining = match_len;
+            let mut step = offset;
+            while remaining > 0 {
+                let take = step.min(remaining);
+                let start = out.len() - step;
+                out.extend_from_within(start..start + take);
+                remaining -= take;
+                step = step.saturating_mul(2);
+            }
         }
     }
 

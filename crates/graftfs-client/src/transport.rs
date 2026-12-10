@@ -156,11 +156,11 @@ impl RpcPool {
     }
 }
 
-/// Binary TCP metadata transport with leader caching and `NotLeader` redirect retries.
+/// Binary TCP metadata transport with per-group leader caching and `NotLeader` redirect retries.
 pub struct TcpMetaTransport {
     node_addrs: HashMap<NodeId, SocketAddr>,
     endpoints: Vec<SocketAddr>,
-    cached_leader: RwLock<Option<SocketAddr>>,
+    cached_leaders: RwLock<HashMap<GroupId, SocketAddr>>,
     chunk_addrs: RwLock<HashMap<ChunkNodeId, SocketAddr>>,
     shard_map: RwLock<Option<(MetadataRouter, Instant)>>,
     pool: RpcPool,
@@ -178,10 +178,19 @@ impl TcpMetaTransport {
         Self {
             node_addrs,
             endpoints,
-            cached_leader: RwLock::new(None),
+            cached_leaders: RwLock::new(HashMap::new()),
             chunk_addrs: RwLock::new(HashMap::new()),
             shard_map: RwLock::new(None),
             pool: RpcPool::new(),
+        }
+    }
+
+    fn request_group_id(req: &MetaWireRequest) -> GroupId {
+        match req {
+            MetaWireRequest::Write { group_id, .. }
+            | MetaWireRequest::Read { group_id, .. }
+            | MetaWireRequest::LeaderInfo { group_id } => *group_id,
+            _ => 1,
         }
     }
 
@@ -196,11 +205,12 @@ impl TcpMetaTransport {
             ));
         }
 
+        let gid = Self::request_group_id(req);
         let mut last_err = FsError::NotLeader { leader_hint: None };
 
-        for attempt in 0..8 {
+        for attempt in 0..16 {
             let mut candidates = Vec::with_capacity(self.endpoints.len() + 1);
-            if let Some(cached) = *self.cached_leader.read() {
+            if let Some(cached) = self.cached_leaders.read().get(&gid).copied() {
                 candidates.push(cached);
             }
             for &ep in &self.endpoints {
@@ -222,14 +232,14 @@ impl TcpMetaTransport {
                                 if let Some(hint_id) = leader_hint
                                     && let Some(&hint_addr) = self.node_addrs.get(hint_id)
                                 {
-                                    *self.cached_leader.write() = Some(hint_addr);
+                                    self.cached_leaders.write().insert(gid, hint_addr);
                                     if hint_addr != addr
                                         && !candidates[idx + 1..].contains(&hint_addr)
                                     {
                                         candidates.insert(idx + 1, hint_addr);
                                     }
                                 } else {
-                                    *self.cached_leader.write() = None;
+                                    self.cached_leaders.write().remove(&gid);
                                 }
                                 last_err = FsError::NotLeader {
                                     leader_hint: *leader_hint,
@@ -240,14 +250,14 @@ impl TcpMetaTransport {
                             }
                             MetaWireResponse::Err(e) => return Err(e.clone()),
                             _ => {
-                                *self.cached_leader.write() = Some(addr);
+                                self.cached_leaders.write().insert(gid, addr);
                                 return Ok(resp);
                             }
                         }
                     }
                     Err(e) => {
-                        if *self.cached_leader.read() == Some(addr) {
-                            *self.cached_leader.write() = None;
+                        if self.cached_leaders.read().get(&gid).copied() == Some(addr) {
+                            self.cached_leaders.write().remove(&gid);
                         }
                         last_err = e;
                     }
@@ -255,7 +265,7 @@ impl TcpMetaTransport {
                 idx += 1;
             }
 
-            let backoff = Duration::from_millis(25 * (attempt + 1).min(4) as u64);
+            let backoff = Duration::from_millis(15 * (attempt + 1).min(6) as u64);
             tokio::time::sleep(backoff).await;
         }
 

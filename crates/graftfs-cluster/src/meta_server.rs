@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::debug;
 
 /// Binary RPC server exposing Graft consensus metadata groups over TCP.
@@ -24,6 +24,7 @@ pub struct MetaRpcServer {
     graft: Arc<Mutex<GraftServer>>,
     chunk_nodes: Arc<RwLock<Vec<ChunkNodeInfo>>>,
     running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
 }
 
 impl MetaRpcServer {
@@ -45,19 +46,26 @@ impl MetaRpcServer {
     ) -> FsResult<Self> {
         let local_addr = listener.local_addr()?;
         let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(Notify::new());
         let placement: Arc<dyn PlacementStrategy> = Arc::new(HealthAwarePlacement::default());
         let rr_cursor = Arc::new(AtomicUsize::new(0));
 
         let accept_running = running.clone();
+        let accept_notify = stop_notify.clone();
         let accept_graft = graft.clone();
         let accept_nodes = chunk_nodes.clone();
 
         tokio::spawn(async move {
             while accept_running.load(Ordering::Relaxed) {
-                match listener.accept().await {
+                let accepted = tokio::select! {
+                    _ = accept_notify.notified() => break,
+                    res = listener.accept() => res,
+                };
+                match accepted {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nodelay(true);
                         let conn_running = accept_running.clone();
+                        let conn_notify = accept_notify.clone();
                         let conn_graft = accept_graft.clone();
                         let conn_nodes = accept_nodes.clone();
                         let conn_placement = placement.clone();
@@ -65,7 +73,11 @@ impl MetaRpcServer {
 
                         tokio::spawn(async move {
                             while conn_running.load(Ordering::Relaxed) {
-                                let frame = match read_frame(&mut stream).await {
+                                let frame_res = tokio::select! {
+                                    _ = conn_notify.notified() => break,
+                                    res = read_frame(&mut stream) => res,
+                                };
+                                let frame = match frame_res {
                                     Ok(f) => f,
                                     Err(_) => break,
                                 };
@@ -96,6 +108,7 @@ impl MetaRpcServer {
             graft,
             chunk_nodes,
             running,
+            stop_notify,
         })
     }
 
@@ -330,5 +343,6 @@ impl MetaRpcServer {
     /// Stops the metadata RPC server (call `graft_server().lock().await.stop()` to stop Raft too).
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
     }
 }

@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tracing::debug;
 
 /// Binary TCP chunk storage node serving parallel put/get/has/delete/health RPCs.
@@ -18,6 +19,7 @@ pub struct ChunkServer {
     local_addr: SocketAddr,
     store: Arc<DiskChunkStore>,
     running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
 }
 
 impl ChunkServer {
@@ -39,19 +41,30 @@ impl ChunkServer {
     ) -> FsResult<Self> {
         let local_addr = listener.local_addr()?;
         let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(Notify::new());
         let accept_running = running.clone();
+        let accept_notify = stop_notify.clone();
         let accept_store = store.clone();
 
         tokio::spawn(async move {
             while accept_running.load(Ordering::Relaxed) {
-                match listener.accept().await {
+                let accepted = tokio::select! {
+                    _ = accept_notify.notified() => break,
+                    res = listener.accept() => res,
+                };
+                match accepted {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nodelay(true);
                         let conn_running = accept_running.clone();
+                        let conn_notify = accept_notify.clone();
                         let conn_store = accept_store.clone();
                         tokio::spawn(async move {
                             while conn_running.load(Ordering::Relaxed) {
-                                let frame = match read_frame(&mut stream).await {
+                                let frame_res = tokio::select! {
+                                    _ = conn_notify.notified() => break,
+                                    res = read_frame(&mut stream) => res,
+                                };
+                                let frame = match frame_res {
                                     Ok(f) => f,
                                     Err(_) => break,
                                 };
@@ -75,6 +88,7 @@ impl ChunkServer {
             local_addr,
             store,
             running,
+            stop_notify,
         })
     }
 
@@ -179,5 +193,6 @@ impl ChunkServer {
     /// Signals the server accept and connection loops to stop.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
     }
 }
