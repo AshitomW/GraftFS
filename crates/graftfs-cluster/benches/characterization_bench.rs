@@ -273,6 +273,36 @@ async fn run_sharded_comparison(shard_count: usize, label_prefix: &str) -> (f64,
     let meta = cluster.meta_transport();
     let payload = vec![0x3Cu8; 1024];
 
+    // Warm up leader-routing cache and TCP connection pool across all shards before timing.
+    for gid in 1..=(shard_count as GroupId) {
+        let resp = meta
+            .send_write(
+                gid,
+                MetaCommand::PutInline {
+                    parent: ROOT_INODE,
+                    name: format!("__warm_{gid}"),
+                    data: payload.clone(),
+                    mode: 0o644,
+                    now_ns: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!matches!(resp, graftfs_proto::MetaResponse::Err(_)));
+        let rresp = meta
+            .send_read(
+                gid,
+                ReadMode::Linearizable,
+                MetaReadRequest::Lookup {
+                    parent: ROOT_INODE,
+                    name: format!("__warm_{gid}"),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rresp, MetaReadResponse::Inode(_)));
+    }
+
     // 32 concurrent writers across 64 tenant keys routed to `shard_count` shards.
     let mut w_lats = Vec::with_capacity(320);
     let mut set = JoinSet::new();
@@ -317,15 +347,15 @@ async fn run_sharded_comparison(shard_count: usize, label_prefix: &str) -> (f64,
         1024,
     );
 
-    // 32 concurrent linearizable readers across the written keys.
-    let mut r_lats = Vec::with_capacity(960);
+    // 32 concurrent linearizable readers across the written keys (n=6400 for stable read window).
+    let mut r_lats = Vec::with_capacity(6400);
     let mut rset = JoinSet::new();
     let t0 = Instant::now();
     for task in 0..32usize {
         let m = meta.clone();
         rset.spawn(async move {
-            let mut local = Vec::with_capacity(30);
-            for j in 0..30usize {
+            let mut local = Vec::with_capacity(200);
+            for j in 0..200usize {
                 let orig_j = j % 10;
                 let tenant = (task * 10 + orig_j) % 64;
                 let gid = ((tenant % shard_count) + 1) as GroupId;
@@ -368,10 +398,13 @@ async fn bench_exp2_graft_vs_single_raft() {
         "\n=== Exp 2: Graft Multi-Group vs Conventional Single-Raft Baseline (32 Concurrent Writers/Readers) ==="
     );
     let (single_w, single_r) = run_sharded_comparison(1, "baseline_single_raft_1g").await;
+    let (g4_w, g4_r) = run_sharded_comparison(4, "graft_sharded_4g").await;
     let (g16_w, g16_r) = run_sharded_comparison(16, "graft_sharded_16g").await;
     let (g64_w, g64_r) = run_sharded_comparison(64, "graft_sharded_64g").await;
     println!(
-        "Speedup vs Single-Raft | 16-shard write={:.2}x read={:.2}x | 64-shard write={:.2}x read={:.2}x",
+        "Speedup vs Single-Raft | 4-shard write={:.2}x read={:.2}x | 16-shard write={:.2}x read={:.2}x | 64-shard write={:.2}x read={:.2}x",
+        g4_w / single_w,
+        g4_r / single_r,
         g16_w / single_w,
         g16_r / single_r,
         g64_w / single_w,

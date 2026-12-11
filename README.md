@@ -7,7 +7,7 @@ GraftFS is a distributed file system built on top of the [Graft](https://github.
 All metadata state replication, multi-group sharding, read linearization, and node health tracking in GraftFS are powered by **Graft** ([github.com/AshitomW/graft](https://github.com/AshitomW/graft)). Specifically, GraftFS builds directly on the following Graft workspace crates:
 
 - `graft-core` — Core Raft consensus state machine, pre-vote, check-quorum, log entries, and flexible quorum models.
-- `graft-node` — Disk-backed WAL (`DiskWal`), snapshot persistence, batched binary/JSON TCP transport, and leader transfer runtime (`GraftServer`).
+- `graft-node` — Segmented shared WAL (`SharedWal`) with dedicated off-thread group-committing WAL worker, parallel-append replication, snapshot persistence, batched binary/JSON TCP transport, lock-free lease reads / fast inline proposals (`GraftReadHandle`), and leader transfer runtime (`GraftServer`).
 - `graft-multigroup` — Logical Raft shard multiplexing, shared group-tick scheduling, quiescence tracking, and range descriptors (`GroupId`, `RangeDescriptor`).
 - `graft-reads` — Quorum `ReadIndex` linearization and lease/follower-read routing (`ReadMode`).
 - `graft-health` — Gray-failure detection, health scoring, and degraded leader step-down policies.
@@ -49,7 +49,7 @@ By inheriting Graft's multi-group engine, GraftFS partitions directory trees and
 | `graftfs-chunk` | Sub-block container format, positional disk I/O (`DiskChunkStore`), metadata cache, `ChunkServer` TCP RPC |
 | `graftfs-client` | Async `GraftFsClient`, metadata/extent TTL cache, parallel chunk striping, hedged sub-block reads |
 | `graftfs-cluster` | `MetaRpcServer`, Graft multi-group wiring, failure-domain placement, background repair & GC coordinator |
-| `graftfs-cli` | `graftfs` CLI tool and local 3-node dev-cluster launcher |
+| `graftfs-cli` | `graftfs` CLI / standalone `meta-node` & `chunk-node` daemons, local `dev-cluster`, and `graftfs-bench` |
 | `graftfs-sim` | Deterministic simulation harness and reference oracle chaos tests |
 
 All workspace crates enforce `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and `clippy::panic = "deny"`.
@@ -101,6 +101,15 @@ graftfs get /projects/demo/data.clone.bin ./downloaded.bin
 graftfs mv /projects/demo/data.bin /projects/demo/data_v2.bin
 graftfs rm /projects/demo/data.clone.bin
 ```
+
+### Multi-Host Daemons & Deployment
+
+For distributed multi-node setups across separate processes or physical hosts, `graftfs` provides standalone daemon subcommands alongside container and SSH automation under [`deploy/`](deploy/):
+
+- `graftfs chunk-node --id <ID> --listen <ADDR> --data-dir <DIR>`
+- `graftfs meta-node --id <ID> --raft-addr <ADDR> --rpc-addr <ADDR> --peers <ID=ADDR,...> --data-dir <DIR> --shards <N> [--chunk-nodes <...>] [--coordinator]`
+- `graftfs-bench` — Remote benchmark driver (`sharded-scale`, `chunk-transfer`, `soak`, `crash-cycle`) supporting per-tenant throughput metrics, telemetry capture, and `--json-out` reports.
+- [`deploy/Dockerfile`](deploy/Dockerfile), [`deploy/docker-compose.yml`](deploy/docker-compose.yml), and [`deploy/run_multihost_matrix.sh`](deploy/run_multihost_matrix.sh) — Multi-container definition and automated `1 / 4 / 16 / 64` shard comparison script for 3 independent hosts.
 
 ## Benchmarks
 

@@ -4,7 +4,7 @@ use crate::placement::{HealthAwarePlacement, PlacementStrategy};
 use bytes::Bytes;
 use graft_core::{NodeId, RaftConfig};
 use graft_multigroup::GroupId;
-use graft_node::{GraftServer, ServerError};
+use graft_node::{GraftReadHandle, GraftServer, ServerError};
 use graftfs_meta::FsMetadataStateMachine;
 use graftfs_proto::{
     ChunkNodeInfo, Frame, FsError, FsResult, MetaCommand, MetaReadResponse, MetaResponse,
@@ -49,11 +49,13 @@ impl MetaRpcServer {
         let stop_notify = Arc::new(Notify::new());
         let placement: Arc<dyn PlacementStrategy> = Arc::new(HealthAwarePlacement::default());
         let rr_cursor = Arc::new(AtomicUsize::new(0));
+        let read_handle: Arc<RwLock<Option<GraftReadHandle>>> = Arc::new(RwLock::new(None));
 
         let accept_running = running.clone();
         let accept_notify = stop_notify.clone();
         let accept_graft = graft.clone();
         let accept_nodes = chunk_nodes.clone();
+        let accept_read_handle = read_handle.clone();
 
         tokio::spawn(async move {
             while accept_running.load(Ordering::Relaxed) {
@@ -70,6 +72,7 @@ impl MetaRpcServer {
                         let conn_nodes = accept_nodes.clone();
                         let conn_placement = placement.clone();
                         let conn_cursor = rr_cursor.clone();
+                        let conn_read_handle = accept_read_handle.clone();
 
                         tokio::spawn(async move {
                             while conn_running.load(Ordering::Relaxed) {
@@ -83,6 +86,7 @@ impl MetaRpcServer {
                                 };
                                 let resp = Self::dispatch_frame(
                                     &conn_graft,
+                                    &conn_read_handle,
                                     &conn_nodes,
                                     &*conn_placement,
                                     &conn_cursor,
@@ -112,8 +116,21 @@ impl MetaRpcServer {
         })
     }
 
+    async fn get_read_handle(
+        graft: &Arc<Mutex<GraftServer>>,
+        cache: &Arc<RwLock<Option<GraftReadHandle>>>,
+    ) -> GraftReadHandle {
+        if let Some(h) = cache.read().clone() {
+            return h;
+        }
+        let h = graft.lock().await.read_handle();
+        *cache.write() = Some(h.clone());
+        h
+    }
+
     async fn dispatch_frame(
         graft: &Arc<Mutex<GraftServer>>,
+        read_handle_cache: &Arc<RwLock<Option<GraftReadHandle>>>,
         chunk_nodes: &Arc<RwLock<Vec<ChunkNodeInfo>>>,
         placement: &dyn PlacementStrategy,
         rr_cursor: &AtomicUsize,
@@ -127,13 +144,13 @@ impl MetaRpcServer {
 
         let resp = match req {
             MetaWireRequest::Write { group_id, cmd } => {
-                Self::handle_write(graft, group_id, cmd).await
+                Self::handle_write(graft, read_handle_cache, group_id, cmd).await
             }
             MetaWireRequest::Read {
                 group_id,
                 mode,
                 req,
-            } => Self::handle_read(graft, group_id, mode, req).await,
+            } => Self::handle_read(graft, read_handle_cache, group_id, mode, req).await,
             MetaWireRequest::AllocatePlacement {
                 chunk_count,
                 replication_factor,
@@ -180,6 +197,7 @@ impl MetaRpcServer {
 
     async fn handle_write(
         graft: &Arc<Mutex<GraftServer>>,
+        read_handle_cache: &Arc<RwLock<Option<GraftReadHandle>>>,
         group_id: GroupId,
         cmd: MetaCommand,
     ) -> MetaWireResponse {
@@ -187,7 +205,12 @@ impl MetaRpcServer {
             Ok(b) => b,
             Err(e) => return MetaWireResponse::Err(e),
         };
-        match GraftServer::propose_command(graft, group_id, bytes).await {
+        let handle = Self::get_read_handle(graft, read_handle_cache).await;
+        let res = match handle.propose_inline_fast(group_id, bytes.clone()).await {
+            Some(r) => r,
+            None => GraftServer::propose_command(graft, group_id, bytes).await,
+        };
+        match res {
             Ok((_, resp_bytes)) => match serde_json::from_slice::<MetaResponse>(&resp_bytes) {
                 Ok(r) => MetaWireResponse::Write(r),
                 Err(e) => MetaWireResponse::Err(FsError::Wire(e.to_string())),
@@ -198,20 +221,27 @@ impl MetaRpcServer {
 
     async fn handle_read(
         graft: &Arc<Mutex<GraftServer>>,
+        read_handle_cache: &Arc<RwLock<Option<GraftReadHandle>>>,
         group_id: GroupId,
         mode: ReadMode,
         req: graftfs_proto::MetaReadRequest,
     ) -> MetaWireResponse {
+        let handle = Self::get_read_handle(graft, read_handle_cache).await;
         let res = match mode {
             ReadMode::Linearizable => {
-                GraftServer::read_state_linearizable(graft, group_id, |sm| {
-                    Self::query_fs_sm(sm, &req)
-                })
-                .await
+                if let Some(fast_res) =
+                    handle.try_read_linearizable(group_id, |sm| Self::query_fs_sm(sm, &req))
+                {
+                    fast_res
+                } else {
+                    GraftServer::read_state_linearizable(graft, group_id, |sm| {
+                        Self::query_fs_sm(sm, &req)
+                    })
+                    .await
+                }
             }
             ReadMode::FollowerSnapshot(ts) => {
-                let guard = graft.lock().await;
-                guard.read_state_follower(group_id, ts, |sm| Self::query_fs_sm(sm, &req))
+                handle.read_follower(group_id, ts, |sm| Self::query_fs_sm(sm, &req))
             }
         };
 

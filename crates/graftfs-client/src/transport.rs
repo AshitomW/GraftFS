@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-const MAX_IDLE_PER_ADDR: usize = 16;
+const MAX_IDLE_PER_ADDR: usize = 64;
 const SHARD_MAP_TTL: Duration = Duration::from_secs(2);
 
 /// Metadata transport abstraction (implemented by both real TCP and deterministic simulation).

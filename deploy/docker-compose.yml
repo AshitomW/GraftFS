@@ -1,0 +1,144 @@
+# Single-host / local container emulation topology (use distinct physical hosts
+# and dedicated NVMe/SSD paths via `deploy/run_multihost_matrix.sh` for multi-host runs).
+# Launch with:
+#   SHARD_COUNT=16 docker compose -f deploy/docker-compose.yml up -d --build
+
+services:
+  chunk-1:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    command: ["chunk-node", "--id", "101", "--listen", "0.0.0.0:7201", "--data-dir", "/data/chunk"]
+    volumes:
+      - chunk1-data:/data/chunk
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.21
+
+  chunk-2:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    command: ["chunk-node", "--id", "102", "--listen", "0.0.0.0:7202", "--data-dir", "/data/chunk"]
+    volumes:
+      - chunk2-data:/data/chunk
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.22
+
+  chunk-3:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    command: ["chunk-node", "--id", "103", "--listen", "0.0.0.0:7203", "--data-dir", "/data/chunk"]
+    volumes:
+      - chunk3-data:/data/chunk
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.23
+
+  meta-1:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    depends_on: [chunk-1, chunk-2, chunk-3]
+    command:
+      - "meta-node"
+      - "--id"
+      - "1"
+      - "--raft-addr"
+      - "0.0.0.0:7001"
+      - "--rpc-addr"
+      - "0.0.0.0:7101"
+      - "--peers"
+      - "1=172.28.0.11:7001,2=172.28.0.12:7002,3=172.28.0.13:7003"
+      - "--data-dir"
+      - "/data/meta"
+      - "--shards"
+      - "${SHARD_COUNT:-1}"
+      - "--chunk-nodes"
+      - "101=172.28.0.21:7201@rack-0/zone-a,102=172.28.0.22:7202@rack-1/zone-b,103=172.28.0.23:7203@rack-2/zone-c"
+      - "--meta-rpc-peers"
+      - "1=172.28.0.11:7101,2=172.28.0.12:7102,3=172.28.0.13:7103"
+      - "--coordinator"
+    ports:
+      - "7101:7101"
+    volumes:
+      - meta1-data:/data/meta
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.11
+
+  meta-2:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    depends_on: [chunk-1, chunk-2, chunk-3]
+    command:
+      - "meta-node"
+      - "--id"
+      - "2"
+      - "--raft-addr"
+      - "0.0.0.0:7002"
+      - "--rpc-addr"
+      - "0.0.0.0:7102"
+      - "--peers"
+      - "1=172.28.0.11:7001,2=172.28.0.12:7002,3=172.28.0.13:7003"
+      - "--data-dir"
+      - "/data/meta"
+      - "--shards"
+      - "${SHARD_COUNT:-1}"
+      - "--chunk-nodes"
+      - "101=172.28.0.21:7201@rack-0/zone-a,102=172.28.0.22:7202@rack-1/zone-b,103=172.28.0.23:7203@rack-2/zone-c"
+    ports:
+      - "7102:7102"
+    volumes:
+      - meta2-data:/data/meta
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.12
+
+  meta-3:
+    build:
+      context: ../..
+      dockerfile: graftfs/deploy/Dockerfile
+    depends_on: [chunk-1, chunk-2, chunk-3]
+    command:
+      - "meta-node"
+      - "--id"
+      - "3"
+      - "--raft-addr"
+      - "0.0.0.0:7003"
+      - "--rpc-addr"
+      - "0.0.0.0:7103"
+      - "--peers"
+      - "1=172.28.0.11:7001,2=172.28.0.12:7002,3=172.28.0.13:7003"
+      - "--data-dir"
+      - "/data/meta"
+      - "--shards"
+      - "${SHARD_COUNT:-1}"
+      - "--chunk-nodes"
+      - "101=172.28.0.21:7201@rack-0/zone-a,102=172.28.0.22:7202@rack-1/zone-b,103=172.28.0.23:7203@rack-2/zone-c"
+    ports:
+      - "7103:7103"
+    volumes:
+      - meta3-data:/data/meta
+    networks:
+      graftnet:
+        ipv4_address: 172.28.0.13
+
+networks:
+  graftnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  meta1-data:
+  meta2-data:
+  meta3-data:
+  chunk1-data:
+  chunk2-data:
+  chunk3-data:
+

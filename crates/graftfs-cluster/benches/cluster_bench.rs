@@ -252,14 +252,19 @@ async fn main() {
         4096,
     );
 
-    // 4. Large streaming write (16 MiB x 20 across 4 x 4 MiB distinct non-deduped chunks, 3x replicated).
+    // 4. Large streaming write (16 MiB across 4 x 4 MiB distinct non-deduped chunks, 3x replicated).
+    let chunk_samples: usize = std::env::var("GRAFTFS_CHUNK_SAMPLES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(20);
     let mut big_16m = vec![0u8; 16 * 1024 * 1024];
     for (i, b) in big_16m.iter_mut().enumerate() {
         *b = ((i * 13 + (i >> 11)) & 0xFF) as u8;
     }
-    let mut bw_lats = Vec::with_capacity(20);
+    let mut bw_lats = Vec::with_capacity(chunk_samples);
     let t0 = Instant::now();
-    for i in 0..20usize {
+    for i in 0..chunk_samples {
         for c in 0..4 {
             let off = c * 4 * 1024 * 1024;
             big_16m[off..off + 8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
@@ -278,10 +283,10 @@ async fn main() {
         big_16m.len(),
     );
 
-    // 5. Large streaming read (16 MiB x 20).
-    let mut br_lats = Vec::with_capacity(20);
+    // 5. Large streaming read (16 MiB).
+    let mut br_lats = Vec::with_capacity(chunk_samples);
     let t0 = Instant::now();
-    for i in 0..20usize {
+    for i in 0..chunk_samples {
         let s = Instant::now();
         let out = client
             .read_file(&format!("/bench/big_{}.bin", i % 4))

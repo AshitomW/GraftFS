@@ -424,7 +424,9 @@ name = "graftfs-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crc32fast",
  "graft-core",
+ "graft-multigroup",
  "graft-node",
  "graftfs-chunk",
  "graftfs-client",
@@ -432,6 +434,8 @@ dependencies = [
  "graftfs-meta",
  "graftfs-proto",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

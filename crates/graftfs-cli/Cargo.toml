@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+crc32fast.workspace = true
 graft-core.workspace = true
+graft-multigroup.workspace = true
 graft-node.workspace = true
 graftfs-chunk.workspace = true
 graftfs-client.workspace = true
@@ -18,7 +20,17 @@ graftfs-cluster.workspace = true
 graftfs-meta.workspace = true
 graftfs-proto.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[[bin]]
+name = "graftfs"
+path = "src/main.rs"
+
+[[bin]]
+name = "graftfs-bench"
+path = "src/bin/graftfs_bench.rs"

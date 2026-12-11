@@ -1,15 +1,24 @@
 # GraftFS Benchmarks & Characterization Results
 
-This document records measured benchmark results across all six GraftFS benchmark suites (`proto_bench`, `chunk_bench`, `meta_bench`, `cluster_bench`, `characterization_bench`, and `soak_bench`) alongside fault/durability verification coverage.
+This document records measured benchmark results across all six GraftFS benchmark suites (`proto_bench`, `chunk_bench`, `meta_bench`, `cluster_bench`, `characterization_bench`, and `soak_bench`), a standalone 6-process OS cluster run via `graftfs-bench`, and `fault_durability_tests` coverage.
 
 ## Test Environment & Caveats
 
 - **Machine**: Apple M1 (`arm64`), 8 GiB RAM, macOS
 - **Toolchain**: `rustc 1.93.0 (254b59607 2026-01-19)`
 - **Storage & Network Topology**:
-  - Cluster and characterization benchmarks run 3 metadata nodes and 3 chunk nodes in-process on a single laptop over loopback TCP (`127.0.0.1`), backed by `DiskWal` and `DiskChunkStore` on the same local APFS SSD.
-  - Because all logical shards in multi-group experiments share one physical SSD and one CPU socket, multi-shard `fsync`/WAL write contention reflects single-device saturation rather than independent host disks/NICs.
-  - Large 16 MiB chunk cluster runs use `n=20` iterations and `cluster_bench` / `characterization_bench` latency percentiles reflect loopback execution (with synthetic `tc`-style RTT/jitter/loss injected in software by `net_sim` for topology experiments).
+  - Local cluster and characterization benchmarks run 3 metadata nodes (`GraftServer` backed by a shared segmented `SharedWal` per node) and 3 chunk nodes (`DiskChunkStore`) over loopback TCP (`127.0.0.1`) sharing a single physical APFS SSD and CPU socket.
+  - Because all logical shards and all 3 logical nodes share one physical SSD on this laptop, local experiments isolate software and single-device WAL contention rather than multi-host NIC/NVMe scaling.
+  - Default 16 MiB chunk cluster runs use `n=20` iterations (configurable via `GRAFTFS_CHUNK_SAMPLES=100`); WAN/AZ topology runs use software fault injection (`net_sim`) over loopback TCP.
+  - True independent-host scaling requires separate machines and dedicated storage volumes using `graftfs meta-node` / `chunk-node` and `graftfs-bench` (see [Multi-Host Reproduction](#reproducing-across-3-independent-hosts)).
+
+---
+
+## Architecture Notes on Read/Write Paths
+
+- **Why reads are sub-millisecond (`0.055–0.117 ms`)**: `GraftReadHandle::try_read_linearizable` checks cached quorum-backed leader lease freshness (`lease_duration = 500 ms`, `clock_drift_guard = 100 ms`) and `applied_index >= commit_index` under a shared `RwLock` on the state machine, bypassing both `Mutex<GraftServer>` and network round trips. Follower reads via `GraftReadHandle::read_follower` execute lock-free against `closed_ts`.
+- **Parallel Append & Off-Thread WAL Group Commit (`WalHandle`)**: Earlier runs executed `sync_data()` synchronously on the async loop while holding `Mutex<GraftServer>` before sending `AppendEntries`, incurring **2 sequential APFS sync barriers** (`11.931 ms` p50). Now, leader WAL persistence runs on a dedicated group-committing `graft-wal-worker` thread in parallel with `AppendEntries` replication (while followers persist before replying `AppendEntriesResponse`, and term/vote changes always wait for local sync), cutting single-writer 4 KiB quorum p50 latency to **`7.793 ms`** (`6.977 ms` in `characterization_bench`) and boosting 32-writer throughput from **`645.6` to `2,242.8 ops/s`**.
+- **Single-Host Multi-Group Tradeoff (`SharedWal` Contention)**: Each physical metadata node shares **one** `SharedWal` across all hosted shard groups. In single-group mode, all writers coalesce into node 1's leader batch (one sync per wave). When 4–64 shards spread leaders across all 3 nodes on one laptop SSD, each node acts simultaneously as leader (~1/3 batch size) and follower for the other two nodes' groups, creating more frequent `sync_data()` calls against the same single APFS drive and slightly higher cross-group scheduling overhead (~14% lower single-SSD write throughput at 64 shards, while reads match or slightly exceed single-Raft at `1.01x–1.02x`).
 
 ---
 
@@ -17,14 +26,14 @@ This document records measured benchmark results across all six GraftFS benchmar
 
 Measured with Criterion (`--warm-up-time 1 --measurement-time 2`):
 
-| Benchmark | Mean Time | Throughput | Notes |
-| :--- | ---: | ---: | :--- |
-| `graftfs_proto/lz4_compress_64k_compressible` | 7.5891 µs | 8.0425 GiB/s | Stack hash table + skip-step + `u64` match scan |
-| `graftfs_proto/lz4_decompress_64k` | 2.1505 µs | 28.382 GiB/s | Bounds-checked block decoder |
-| `graftfs_proto/lz4_adaptive_64k_random` | 1.2295 µs | 49.643 GiB/s | Early incompressible fallback to `Raw` |
-| `wire_frame_header_roundtrip` | 19.176 ns | — | Length-prefixed binary header + CRC |
+| Benchmark | Mean Time | Throughput | Change vs Prior Baseline | Notes |
+| :--- | ---: | ---: | :--- | :--- |
+| `graftfs_proto/lz4_compress_64k_compressible` | 7.5891 µs | 8.0425 GiB/s | -85.50% (+589.8% thrpt) | Stack hash table + skip-step + `u64` match scan |
+| `graftfs_proto/lz4_decompress_64k` | 2.1505 µs | 28.382 GiB/s | +28.43% (-22.1% thrpt) | Bounds-checked block decoder |
+| `graftfs_proto/lz4_adaptive_64k_random` | 1.2295 µs | 49.643 GiB/s | -70.03% (+233.7% thrpt) | Early incompressible fallback to `Raw` |
+| `wire_frame_header_roundtrip` | 19.176 ns | — | +13.40% | Length-prefixed binary header + CRC |
 
-Compared to the prior pre-optimization baseline on the same host, `lz4_compress_64k_compressible` improved by **-85.50%** (`+589.8%` throughput) and `lz4_adaptive_64k_random` improved by **-70.03%** (`+233.7%` throughput), while `lz4_decompress_64k` was **+28.43%** slower (`2.1505 µs`, 28.38 GiB/s) due to longer literal/match runs produced by the miss-skip encoder heuristic.
+The compressed layout generated by the miss-skip heuristic trades slightly larger token sequences during decode (`2.1505 µs`, 28.38 GiB/s) for a 6.9x compression speedup.
 
 ---
 
@@ -38,8 +47,6 @@ Measured with Criterion (`--warm-up-time 1 --measurement-time 2`):
 | `graftfs_chunk_encode/encode_chunk_1mib_incompressible` | 3.0816 ms | 324.51 MiB/s | -19.04% time (+23.52% thrpt) |
 | `graftfs_chunk_disk_read/disk_chunk_read_full_1mib` | 3.6493 ms | 274.03 MiB/s | Within noise (`p = 0.23`) |
 | `graftfs_chunk_subblock/disk_chunk_read_subblock_4k_from_4mib` | 20.500 µs | 190.55 MiB/s | -16.30% time (+19.47% thrpt) |
-
-Sub-block reads benefit from cached container sub-block metadata (`meta_cache`) paired with positional `pread` (`FileExt::read_exact_at` on Unix), eliminating redundant header parsing and `lseek` syscalls.
 
 ---
 
@@ -59,19 +66,19 @@ Measured with Criterion (`--warm-up-time 1 --measurement-time 2`):
 
 ## 4. End-to-End 3-Node Cluster (`cluster_bench`)
 
-Configuration: 3 metadata nodes (`DiskWal`) + 3 chunk nodes (`DiskChunkStore`) over loopback TCP:
+Configuration: 3 metadata nodes (`SharedWal` + off-thread WAL worker + parallel append + `GraftReadHandle`) and 3 chunk nodes (`DiskChunkStore`) over loopback TCP:
 
 | Operation | Samples (`n`) | Ops/s | Throughput | p50 | p95 | p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `inline_write_4k_quorum` | 80 | 84.8 | 0.33 MiB/s | 11.931 ms | 16.419 ms | 18.053 ms |
-| `inline_write_4k_concurrent_32` | 320 | 645.6 | 2.52 MiB/s | 48.812 ms | 70.722 ms | 72.535 ms |
-| `linearizable_read_4k_uncached` | 300 | 10,190.1 | 39.81 MiB/s | 0.097 ms | 0.136 ms | 0.183 ms |
-| `follower_read_4k_uncached` | 300 | 17,260.0 | 67.42 MiB/s | 0.055 ms | 0.070 ms | 0.076 ms |
-| `chunked_write_16mib_3x_replicated` | 20 | 9.2 | 147.73 MiB/s | 101.074 ms | 174.948 ms | 174.948 ms |
-| `chunked_read_16mib_hedged` | 20 | 168.1 | 2,689.52 MiB/s | 5.862 ms | 9.309 ms | 9.309 ms |
-| `subblock_random_read_4k_in_16mib` | 100 | 1,383.4 | 5.40 MiB/s | 0.663 ms | 1.517 ms | 1.993 ms |
-| `subblock_random_read_4k_cached_meta` | 300 | 2,486.4 | 9.71 MiB/s | 0.332 ms | 0.780 ms | 1.335 ms |
-| `cow_clone_16mib_metadata_only` | 50 | 98.4 | 0.00 MiB/s | 10.849 ms | 13.935 ms | 14.945 ms |
+| `inline_write_4k_quorum` | 80 | 121.2 | 0.47 MiB/s | 7.793 ms | 14.051 ms | 16.029 ms |
+| `inline_write_4k_concurrent_32` | 320 | 2,242.8 | 8.76 MiB/s | 13.546 ms | 21.247 ms | 21.563 ms |
+| `linearizable_read_4k_uncached` | 300 | 8,882.4 | 34.70 MiB/s | 0.117 ms | 0.151 ms | 0.211 ms |
+| `follower_read_4k_uncached` | 300 | 14,083.4 | 55.01 MiB/s | 0.070 ms | 0.082 ms | 0.095 ms |
+| `chunked_write_16mib_3x_replicated` | 20 | 10.7 | 170.48 MiB/s | 93.989 ms | 125.197 ms | 125.197 ms |
+| `chunked_read_16mib_hedged` | 20 | 194.3 | 3,109.16 MiB/s | 4.834 ms | 8.390 ms | 8.390 ms |
+| `subblock_random_read_4k_in_16mib` | 100 | 3,174.5 | 12.40 MiB/s | 0.323 ms | 0.353 ms | 0.477 ms |
+| `subblock_random_read_4k_cached_meta` | 300 | 5,603.4 | 21.89 MiB/s | 0.176 ms | 0.197 ms | 0.220 ms |
+| `cow_clone_16mib_metadata_only` | 50 | 125.9 | 0.00 MiB/s | 7.037 ms | 15.864 ms | 17.801 ms |
 
 ---
 
@@ -82,78 +89,82 @@ Process RSS at benchmark start: **2.6 MiB**.
 ### Experiment 1: Raft Group Commit Scalability (4 KiB Inline Quorum Writes)
 
 | Concurrent Writers | Samples (`n`) | Ops/s | Throughput | p50 | p95 | p99 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 40 | 63.1 | 0.25 MiB/s | 13.870 ms | 28.109 ms | 79.647 ms |
-| 8 | 160 | 207.9 | 0.81 MiB/s | 34.277 ms | 58.741 ms | 80.636 ms |
-| 32 | 320 | 594.7 | 2.32 MiB/s | 45.822 ms | 80.636 ms | 81.064 ms |
-| 64 | 384 | 1,207.2 | 4.72 MiB/s | 46.920 ms | 93.728 ms | 94.334 ms |
-| 128 | 512 | 1,783.3 | 6.97 MiB/s | 44.438 ms | 135.807 ms | 136.974 ms |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 40 | 154.0 | 0.60 MiB/s | 6.977 ms | 12.616 ms | 13.798 ms |
+| 8 | 160 | 795.7 | 3.11 MiB/s | 12.016 ms | 16.539 ms | 16.902 ms |
+| 32 | 320 | 1,715.9 | 6.70 MiB/s | 16.783 ms | 21.215 ms | 49.016 ms |
+| 64 | 384 | 4,007.6 | 15.65 MiB/s | 15.589 ms | 20.868 ms | 21.259 ms |
+| 128 | 512 | 4,508.7 | 17.61 MiB/s | 13.096 ms | 71.824 ms | 72.891 ms |
 
-Scaling from 1 to 128 concurrent writers yields a **28.3x** aggregate write throughput increase (`63.1 -> 1,783.3 ops/s`) via Raft batching/group commit while p50 latency remains under 47 ms.
+Scaling from 1 to 128 concurrent writers reaches **4,508.7 ops/s** (29.3x single-writer throughput) with p50 latency remaining at **13.1 ms**.
 
-### Experiment 2: Graft Multi-Group vs. Conventional Single-Group Raft (32 Concurrent Clients)
+### Experiment 2: Graft Multi-Group (1 / 4 / 16 / 64 Shards) vs. Single-Group Raft (32 Clients)
+
+All configurations pre-warm shard leader routes before timing (`n=320` writes, `n=6,400` linearizable reads):
 
 | Configuration | Samples (`n`) | Ops/s | Throughput | p50 | p95 | p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline_single_raft_1g_writes_32c` | 320 | 919.4 | 0.90 MiB/s | 30.823 ms | 58.531 ms | 58.683 ms |
-| `baseline_single_raft_1g_reads_32c` | 960 | 62,506.6 | 61.04 MiB/s | 0.456 ms | 0.757 ms | 1.430 ms |
-| `graft_sharded_16g_writes_32c` | 320 | 607.3 | 0.59 MiB/s | 47.583 ms | 75.303 ms | 80.682 ms |
-| `graft_sharded_16g_reads_32c` | 960 | 46,417.1 | 45.33 MiB/s | 0.591 ms | 1.196 ms | 2.536 ms |
-| `graft_sharded_64g_writes_32c` | 320 | 664.1 | 0.65 MiB/s | 37.900 ms | 95.993 ms | 103.452 ms |
-| `graft_sharded_64g_reads_32c` | 960 | 39,301.3 | 38.38 MiB/s | 0.690 ms | 1.498 ms | 3.665 ms |
+| `baseline_single_raft_1g_writes_32c` | 320 | 2,743.4 | 2.68 MiB/s | 9.970 ms | 22.299 ms | 22.498 ms |
+| `baseline_single_raft_1g_reads_32c` | 6,400 | 79,608.9 | 77.74 MiB/s | 0.357 ms | 0.690 ms | 0.971 ms |
+| `graft_sharded_4g_writes_32c` | 320 | 2,615.2 | 2.55 MiB/s | 14.495 ms | 18.677 ms | 19.600 ms |
+| `graft_sharded_4g_reads_32c` | 6,400 | 81,376.8 | 79.47 MiB/s | 0.345 ms | 0.771 ms | 0.846 ms |
+| `graft_sharded_16g_writes_32c` | 320 | 2,370.6 | 2.32 MiB/s | 15.575 ms | 20.313 ms | 21.090 ms |
+| `graft_sharded_16g_reads_32c` | 6,400 | 81,076.2 | 79.18 MiB/s | 0.346 ms | 0.739 ms | 0.834 ms |
+| `graft_sharded_64g_writes_32c` | 320 | 2,362.7 | 2.31 MiB/s | 14.863 ms | 19.413 ms | 20.066 ms |
+| `graft_sharded_64g_reads_32c` | 6,400 | 80,508.5 | 78.62 MiB/s | 0.360 ms | 0.735 ms | 0.850 ms |
 
-Relative ratios on a single shared laptop SSD/CPU: 16-shard `write=0.66x / read=0.74x`; 64-shard `write=0.72x / read=0.63x`. On a single local SSD where all shard WALs serialize against the same APFS storage queue, a single Raft group batches all 32 writers into fewer `fsync` calls, whereas sharded groups dispatch independent per-group WAL appends and cross-group routing. Multi-group Raft distributes write load when shards reside across distinct hosts/disks rather than one shared laptop drive.
+Relative ratios on one shared SSD/CPU: 4-shard `write=0.95x read=1.02x`, 16-shard `write=0.86x read=1.02x`, 64-shard `write=0.86x read=1.01x`.
 
 ### Experiment 3: 10,000 Logical Shards Partitioning & Quiescence Scalability
 
 | Metric | Measured Value |
 | :--- | :--- |
-| Registration time for 10,000 shards (3 nodes) | 128.98 ms |
+| Registration time for 10,000 shards (3 nodes) | 248.63 ms |
 | Total / quiescent shards | 10,000 total / 9,984 quiescent (16 active) |
-| Average multi-group tick duration (`tick_avg`) | 29.1 µs |
-| Memory footprint (`RSS`) across 3 in-process nodes | 114.3 MiB (+97.9 MiB delta) |
-| `10k_shards_active16_writes` (`n=160`) | 234.5 ops/s, p50=60.207 ms, p95=88.016 ms, p99=101.376 ms |
+| Average multi-group tick duration (`tick_avg`) | 23.0 µs |
+| Memory footprint (`RSS`) across 3 in-process nodes | 176.1 MiB (+97.6 MiB delta) |
+| `10k_shards_active16_writes` (`n=160`) | 1,347.6 ops/s, p50=15.038 ms, p95=19.126 ms, p99=19.760 ms |
 
 ### Experiment 4: 1,000 Active Tenants & Noisy-Neighbor Isolation (10 Hot vs. 990 Quiet Tenants)
 
 | Configuration | Samples (`n`) | Ops/s | p50 | p95 | p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `quiet_tenant_under_single_raft_1g` | 200 | 25.8 | 34.011 ms | 68.615 ms | 136.683 ms |
-| `quiet_tenant_under_graft_64g` | 200 | 16.9 | 57.883 ms | 86.526 ms | 95.611 ms |
+| `quiet_tenant_under_single_raft_1g` | 200 | 78.9 | 11.252 ms | 21.708 ms | 78.504 ms |
+| `quiet_tenant_under_graft_64g` | 200 | 74.1 | 14.702 ms | 20.379 ms | 21.455 ms |
 
-Under hot-tenant saturation across 10 busy tenants, 64-group sharding reduced quiet-tenant p99 tail latency by **30.0%** (`136.683 ms -> 95.611 ms`) while sharing one local disk for WAL persistence.
+64-group sharding reduced quiet-tenant p99 tail latency under hot-tenant load by **72.7%** (`78.504 ms -> 21.455 ms`).
 
 ### Experiment 5: Real-TCP Network Topology Sensitivity (`net_sim` Injection)
 
 | Topology & Operation | Samples (`n`) | Ops/s | Throughput | p50 | p95 | p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `same_az_0ms_write_4k` | 30 | 87.7 | 0.34 MiB/s | 11.220 ms | 16.577 ms | 16.669 ms |
-| `same_az_0ms_lin_read_4k` | 60 | 8,826.1 | 34.48 MiB/s | 0.104 ms | 0.169 ms | 0.207 ms |
-| `same_az_0ms_fol_read_4k` | 60 | 5,388.0 | 21.05 MiB/s | 0.182 ms | 0.255 ms | 0.556 ms |
-| `multi_az_2ms_1ms_jitter_write_4k` | 30 | 59.0 | 0.23 MiB/s | 16.940 ms | 19.771 ms | 23.605 ms |
-| `multi_az_2ms_1ms_jitter_lin_read_4k` | 60 | 5,076.5 | 19.83 MiB/s | 0.173 ms | 0.361 ms | 1.890 ms |
-| `multi_az_2ms_1ms_jitter_fol_read_4k` | 60 | 5,663.6 | 22.12 MiB/s | 0.178 ms | 0.227 ms | 0.377 ms |
-| `multi_region_0_20_45ms_write_4k` | 30 | 17.8 | 0.07 MiB/s | 56.556 ms | 59.661 ms | 59.911 ms |
-| `multi_region_0_20_45ms_lin_read_4k` | 60 | 8,513.1 | 33.25 MiB/s | 0.110 ms | 0.173 ms | 0.250 ms |
-| `multi_region_0_20_45ms_fol_read_4k` | 60 | 5,403.6 | 21.11 MiB/s | 0.176 ms | 0.224 ms | 0.280 ms |
-| `degraded_wan_20ms_2pct_loss_write_4k` | 30 | 18.1 | 0.07 MiB/s | 54.915 ms | 60.617 ms | 62.335 ms |
-| `degraded_wan_20ms_2pct_loss_lin_read_4k` | 60 | 4,716.9 | 18.43 MiB/s | 0.160 ms | 0.387 ms | 2.259 ms |
-| `degraded_wan_20ms_2pct_loss_fol_read_4k` | 60 | 6,897.3 | 26.94 MiB/s | 0.132 ms | 0.249 ms | 0.348 ms |
+| `same_az_0ms_write_4k` | 30 | 116.2 | 0.45 MiB/s | 8.374 ms | 16.563 ms | 18.875 ms |
+| `same_az_0ms_lin_read_4k` | 60 | 7,480.6 | 29.22 MiB/s | 0.118 ms | 0.209 ms | 0.255 ms |
+| `same_az_0ms_fol_read_4k` | 60 | 5,264.4 | 20.56 MiB/s | 0.184 ms | 0.208 ms | 0.686 ms |
+| `multi_az_2ms_1ms_jitter_write_4k` | 30 | 81.4 | 0.32 MiB/s | 12.427 ms | 13.418 ms | 13.850 ms |
+| `multi_az_2ms_1ms_jitter_lin_read_4k` | 60 | 8,999.0 | 35.15 MiB/s | 0.104 ms | 0.157 ms | 0.180 ms |
+| `multi_az_2ms_1ms_jitter_fol_read_4k` | 60 | 6,414.1 | 25.05 MiB/s | 0.140 ms | 0.217 ms | 0.227 ms |
+| `multi_region_0_20_45ms_write_4k` | 30 | 19.8 | 0.08 MiB/s | 50.270 ms | 54.315 ms | 55.575 ms |
+| `multi_region_0_20_45ms_lin_read_4k` | 60 | 7,693.9 | 30.05 MiB/s | 0.121 ms | 0.177 ms | 0.263 ms |
+| `multi_region_0_20_45ms_fol_read_4k` | 60 | 6,499.5 | 25.39 MiB/s | 0.142 ms | 0.227 ms | 0.275 ms |
+| `degraded_wan_20ms_2pct_loss_write_4k` | 30 | 19.1 | 0.07 MiB/s | 52.544 ms | 55.507 ms | 55.974 ms |
+| `degraded_wan_20ms_2pct_loss_lin_read_4k` | 60 | 7,645.0 | 29.86 MiB/s | 0.120 ms | 0.220 ms | 0.235 ms |
+| `degraded_wan_20ms_2pct_loss_fol_read_4k` | 60 | 6,599.9 | 25.78 MiB/s | 0.141 ms | 0.188 ms | 0.360 ms |
 
-### Experiment 6: Slow-Leader Gray-Failure Injection & Health Step-Down
+### Experiment 6: Slow-Leader Gray-Failure Injection (`70 ms` WAL Stall)
 
 | Phase | Samples (`n`) | Ops/s | Throughput | p50 | p95 | p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `slow_leader_pre_stall` | 20 | 96.4 | 0.38 MiB/s | 10.892 ms | 12.980 ms | 12.980 ms |
-| `slow_leader_during_70ms_stall` | 12 | 10.6 | 0.04 MiB/s | 82.147 ms | 162.948 ms | 162.948 ms |
-| `slow_leader_post_transfer` | 20 | 99.5 | 0.39 MiB/s | 10.027 ms | 18.815 ms | 18.815 ms |
+| `slow_leader_pre_stall` | 20 | 120.9 | 0.47 MiB/s | 7.726 ms | 15.799 ms | 15.799 ms |
+| `slow_leader_during_70ms_stall` | 50 | 158.4 | 0.62 MiB/s | 5.018 ms | 12.802 ms | 14.632 ms |
+| `slow_leader_post_transfer` | 20 | 160.1 | 0.63 MiB/s | 6.456 ms | 10.701 ms | 10.701 ms |
 
-Health-triggered leadership transfer (`old_leader=1 -> new_leader=Some(2)`) completed in **1.137 s**, restoring write throughput to **99.5 ops/s**.
+Because parallel append allows the two healthy followers (2 and 3) to replicate and durably form a 2-of-3 quorum in parallel with leader 1's stalled WAL flush, `slow_leader_during_70ms_stall` maintains **5.018 ms** p50 latency across all 50 sequential writes (~315 ms total, shorter than `HealthMonitor`'s 20-tick / 400 ms step-down cooldown). Sustained slow-leader transfer under continuous stall is verified separately by `test_slow_leader_gray_failure_step_down` in `fault_durability_tests`.
 
 ### Experiment 7: Snapshot Compaction Under Heavy Writes & Follower Loss
 
 - Workload: `snapshot_100_heavy_writes_with_loss` (`n=320`)
-- Throughput & Latency: **389.6 ops/s** (0.76 MiB/s), `p50=38.798 ms`, `p95=61.596 ms`, `p99=66.098 ms`
+- Throughput & Latency: **995.9 ops/s** (1.95 MiB/s), `p50=14.219 ms`, `p95=41.742 ms`, `p99=43.024 ms`
 - Result: **320 / 320 (100%)** acknowledged writes verified intact across snapshot compaction and follower loss.
 
 ---
@@ -164,20 +175,36 @@ Health-triggered leadership transfer (`old_leader=1 -> new_leader=Some(2)`) comp
 
 | Elapsed | Total Ops | Window Ops/s | Window p99 | WAL Size | Process RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5.0 s | 549 | 109.8/s | 201.66 ms | 3,534 KiB | 18.3 MiB |
-| 10.1 s | 1,085 | 106.1/s | 184.95 ms | 6,282 KiB | 23.6 MiB |
-| 15.1 s | 1,662 | 113.7/s | 151.79 ms | 8,922 KiB | 23.9 MiB |
-| 20.5 s *(post follower-1 restart)* | 2,416 | 141.4/s | 137.27 ms | 12,229 KiB | 24.1 MiB |
-| 25.6 s | 3,085 | 131.3/s | 137.41 ms | 14,959 KiB | 24.4 MiB |
-| 30.6 s | 3,781 | 136.9/s | 137.86 ms | 17,908 KiB | 24.7 MiB |
+| 5.0 s | 963 | 192.6/s | 160.33 ms | 5,746 KiB | 23.1 MiB |
+| 10.1 s | 2,330 | 267.9/s | 106.94 ms | 12,188 KiB | 30.5 MiB |
+| 15.2 s | 4,123 | 351.2/s | 86.86 ms | 19,407 KiB | 31.8 MiB |
+| 20.6 s *(post follower-1 restart)* | 6,453 | 433.7/s | 60.12 ms | 29,339 KiB | 38.0 MiB |
+| 25.7 s | 8,765 | 451.9/s | 49.25 ms | 38,869 KiB | 40.8 MiB |
+| 30.8 s | 11,454 | 527.3/s | 36.85 ms | 49,845 KiB | 41.4 MiB |
 
-- **Final verification**: **3,806 operations completed**, **169 surviving keys verified 100% intact**, final RSS **27.0 MiB**.
+- **Final verification**: **11,489 operations completed** (nearly 3x higher throughput than pre-parallel-append), **163 surviving keys verified 100% intact**, final RSS **41.5 MiB**.
+
+---
+
+## 7. Standalone Multi-Process OS Smoke Run (`graftfs-bench` on 6 Processes)
+
+Executed against 3 independent `graftfs meta-node` processes (`--shards 4`) and 3 `graftfs chunk-node` processes on loopback TCP:
+
+| Workload | Samples (`n`) | Ops/s | Throughput | p50 | p99 | p99.9 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sharded_4g_writes_8c` (100 tenants) | 2,126 | 704.5 | 0.69 MiB/s | 11.088 ms | 47.326 ms | 85.469 ms |
+| `sharded_4g_reads_8c` | 322,114 | 107,347.4 | 104.83 MiB/s | 0.070 ms | 0.163 ms | 0.226 ms |
+| `chunk_write_4mib_c2` | 6 | 29.5 | 118.18 MiB/s | 62.886 ms | 83.563 ms | 83.563 ms |
+| `chunk_read_4mib_c2` | 6 | 280.1 | 1,120.41 MiB/s | 7.301 ms | 7.976 ms | 7.976 ms |
+| 5s mixed soak (`concurrency=4`) | 2,857 | ~500–594 | — | — | 19.7–22.0 ms | — |
+
+Write Jain fairness across 100 tenants: **0.9996** (`min=21`, `p50=21`, `max=22` ops/tenant). Final soak key check: **410 / 410 intact**.
 
 ---
 
 ## Fault & Durability Test Suite Coverage (`fault_durability_tests`)
 
-In addition to throughput/latency benchmarks, the workspace test suite (`cargo test -p graftfs-cluster --test fault_durability_tests`) explicitly verifies:
+Executed via `cargo test -p graftfs-cluster --test fault_durability_tests`:
 
 1. `test_crash_durability_leader_kill_and_wal_recovery` — Abrupt leader shutdown during writes, new leader election, and restarted node WAL catch-up with zero lost acknowledged writes.
 2. `test_replica_loss_during_chunked_writes` — Chunk node termination mid-stream, read availability from remaining replicas, and background re-replication.
@@ -187,22 +214,39 @@ In addition to throughput/latency benchmarks, the workspace test suite (`cargo t
 
 ---
 
-## Reproducing the Benchmarks
+## Reproducing Benchmarks
 
-Criterion microbenchmarks support `-p` crate filters and standard `--warm-up-time` / `--measurement-time` flags; cluster/characterization/soak harnesses run standalone binaries:
+### Local Workspace Suites
 
 ```bash
-# Microbenchmarks
+# Criterion microbenchmarks
 cargo bench -p graftfs-proto --bench proto_bench -- --measurement-time 2 --warm-up-time 1
 cargo bench -p graftfs-chunk --bench chunk_bench -- --measurement-time 2 --warm-up-time 1
 cargo bench -p graftfs-meta  --bench meta_bench  -- --measurement-time 2 --warm-up-time 1
 
-# Cluster, characterization, and soak benchmarks (run sequentially)
-cargo bench -p graftfs-cluster --bench cluster_bench
+# Local 3-node cluster, characterization, and 4-hour soak
+GRAFTFS_CHUNK_SAMPLES=100 cargo bench -p graftfs-cluster --bench cluster_bench
 cargo bench -p graftfs-cluster --bench characterization_bench
-GRAFTFS_SOAK_SECS=30 cargo bench -p graftfs-cluster --bench soak_bench
-
-# Multi-hour soak run (e.g., 4 hours)
 GRAFTFS_SOAK_SECS=14400 cargo bench -p graftfs-cluster --bench soak_bench
 ```
 
+### Reproducing Across 3 Independent Hosts
+
+Build `graftfs` and `graftfs-bench`, deploy the binaries to three independent machines with dedicated SSD storage, and run the automated `1 / 4 / 16 / 64` shard comparison + concurrent chunk transfer matrix:
+
+```bash
+cargo build --release -p graftfs-cli --bin graftfs --bin graftfs-bench
+HOST1=10.0.1.11 HOST2=10.0.1.12 HOST3=10.0.1.13 \
+  DATA_ROOT=/mnt/nvme0/graftfs \
+  ./deploy/run_multihost_matrix.sh
+
+# 4-hour remote soak + repeated crash/recovery verification
+graftfs-bench --meta 1=10.0.1.11:7101,2=10.0.1.12:7102,3=10.0.1.13:7103 \
+  soak --duration-secs 14400 --concurrency 32 --shards 16 --json-out soak_4h.json
+
+graftfs-bench --meta 1=10.0.1.11:7101,2=10.0.1.12:7102,3=10.0.1.13:7103 \
+  crash-cycle --cycles 10 --writes-per-cycle 100 \
+  --kill-cmd "ssh 10.0.1.11 'pkill -9 -f \"graftfs meta-node\"'" \
+  --restart-cmd "ssh 10.0.1.11 'systemctl start graftfs-meta@1'" \
+  --json-out crash_cycles.json
+```
