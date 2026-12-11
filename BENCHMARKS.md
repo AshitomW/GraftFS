@@ -2,6 +2,8 @@
 
 This document records measured benchmark results across all six GraftFS benchmark suites (`proto_bench`, `chunk_bench`, `meta_bench`, `cluster_bench`, `characterization_bench`, and `soak_bench`), a standalone 6-process OS cluster run via `graftfs-bench`, and `fault_durability_tests` coverage.
 
+> **Disclaimer**: All benchmarks, soak runs, and fault-injection suites below were executed on a **single local machine** (Apple M1, 8 GiB RAM) over loopback TCP (`127.0.0.1`) sharing one physical SSD and CPU socket, with WAN/AZ faults injected in software. Real-world performance, tail latency, and multi-group scaling on an actual multi-host distributed system will vary substantially based on hardware, independent NVMe/SSD devices, physical NIC bandwidth/RTT, OS scheduler contention, and workload patterns.
+
 ## Test Environment & Caveats
 
 - **Machine**: Apple M1 (`arm64`), 8 GiB RAM, macOS

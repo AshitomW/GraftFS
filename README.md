@@ -114,3 +114,11 @@ For distributed multi-node setups across separate processes or physical hosts, `
 ## Benchmarks
 
 Detailed methodology, environment caveats, Graft vs. single-group Raft comparisons, and full measurement tables across all six benchmark suites are documented separately in **[BENCHMARKS.md](BENCHMARKS.md)**.
+
+## Testing & Performance Disclaimer
+
+All tests, fault simulations, and benchmarks reported in this repository were executed on a single local machine (`arm64` laptop, 8 GiB RAM) using loopback TCP (`127.0.0.1`), shared CPU/SSD resources, and software-injected network faults (`net_sim`). Actual throughput, latency, resource utilization, and multi-group scaling on an independent multi-host distributed cluster will vary depending on physical network conditions, independent storage hardware, node placement, and workload characteristics. To benchmark across independent machines, use `graftfs meta-node` / `chunk-node` with `graftfs-bench` and [`deploy/run_multihost_matrix.sh`](deploy/run_multihost_matrix.sh).
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for full license text.
