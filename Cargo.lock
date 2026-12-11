@@ -314,6 +314,7 @@ dependencies = [
 [[package]]
 name = "graft-blob"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "bytes",
  "graft-core",
@@ -326,6 +327,7 @@ dependencies = [
 [[package]]
 name = "graft-core"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "bytes",
  "rand",
@@ -338,6 +340,7 @@ dependencies = [
 [[package]]
 name = "graft-health"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "graft-core",
  "serde",
@@ -347,6 +350,7 @@ dependencies = [
 [[package]]
 name = "graft-multigroup"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "bytes",
  "graft-core",
@@ -358,6 +362,7 @@ dependencies = [
 [[package]]
 name = "graft-node"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "bytes",
  "graft-blob",
@@ -377,6 +382,7 @@ dependencies = [
 [[package]]
 name = "graft-reads"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "graft-core",
  "serde",
@@ -386,6 +392,7 @@ dependencies = [
 [[package]]
 name = "graft-sim"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -396,6 +403,7 @@ dependencies = [
 [[package]]
 name = "graft-storage"
 version = "0.1.0"
+source = "git+https://github.com/AshitomW/graft.git?rev=d9760c03b55441d579bc769d343f661fe97493a7#d9760c03b55441d579bc769d343f661fe97493a7"
 dependencies = [
  "bytes",
  "graft-core",

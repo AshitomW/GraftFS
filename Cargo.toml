@@ -43,18 +43,29 @@ tokio = { version = "1.53.1", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
-graft-core = { path = "../graft/crates/graft-core" }
-graft-blob = { path = "../graft/crates/graft-blob" }
-graft-health = { path = "../graft/crates/graft-health" }
-graft-multigroup = { path = "../graft/crates/graft-multigroup" }
-graft-node = { path = "../graft/crates/graft-node" }
-graft-reads = { path = "../graft/crates/graft-reads" }
-graft-sim = { path = "../graft/crates/graft-sim" }
-graft-storage = { path = "../graft/crates/graft-storage" }
+graft-core = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-blob = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-health = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-multigroup = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-node = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-reads = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-sim = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
+graft-storage = { git = "https://github.com/AshitomW/graft.git", rev = "d9760c03b55441d579bc769d343f661fe97493a7" }
 
 graftfs-proto = { path = "crates/graftfs-proto" }
 graftfs-chunk = { path = "crates/graftfs-chunk" }
 graftfs-meta = { path = "crates/graftfs-meta" }
 graftfs-cluster = { path = "crates/graftfs-cluster" }
 graftfs-client = { path = "crates/graftfs-client" }
+
+# Uncomment below when co-developing a local sibling `../graft` checkout:
+# [patch."https://github.com/AshitomW/graft.git"]
+# graft-core = { path = "../graft/crates/graft-core" }
+# graft-blob = { path = "../graft/crates/graft-blob" }
+# graft-health = { path = "../graft/crates/graft-health" }
+# graft-multigroup = { path = "../graft/crates/graft-multigroup" }
+# graft-node = { path = "../graft/crates/graft-node" }
+# graft-reads = { path = "../graft/crates/graft-reads" }
+# graft-sim = { path = "../graft/crates/graft-sim" }
+# graft-storage = { path = "../graft/crates/graft-storage" }
 

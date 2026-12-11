@@ -56,19 +56,19 @@ All workspace crates enforce `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "
 
 ## Building & Testing
 
-GraftFS expects the [`graft`](https://github.com/AshitomW/graft) repository as a sibling directory (`../graft` relative to the `graftfs` root, as configured in `Cargo.toml`).
+GraftFS pulls its [`graft`](https://github.com/AshitomW/graft) dependency directly via Git (pinned to a verified revision in `Cargo.toml`), so a standalone clone builds and runs tests directly without a sibling checkout:
 
 ```bash
-# Clone sibling repositories
-git clone https://github.com/AshitomW/graft.git
-git clone <graftfs-repo-url> graftfs
-cd graftfs
+git clone https://github.com/AshitomW/GraftFS.git
+cd GraftFS
 
 # Format, lint, and run all unit, integration, fault-durability, and chaos tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+When co-developing changes across a local `../graft` checkout, override the Git dependency using a `[patch."https://github.com/AshitomW/graft.git"]` block (documented in `Cargo.toml` or `.cargo/config.toml`).
 
 ### Fault, Durability & Chaos Verification
 

@@ -6,8 +6,8 @@
 services:
   chunk-1:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     command: ["chunk-node", "--id", "101", "--listen", "0.0.0.0:7201", "--data-dir", "/data/chunk"]
     volumes:
       - chunk1-data:/data/chunk
@@ -17,8 +17,8 @@ services:
 
   chunk-2:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     command: ["chunk-node", "--id", "102", "--listen", "0.0.0.0:7202", "--data-dir", "/data/chunk"]
     volumes:
       - chunk2-data:/data/chunk
@@ -28,8 +28,8 @@ services:
 
   chunk-3:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     command: ["chunk-node", "--id", "103", "--listen", "0.0.0.0:7203", "--data-dir", "/data/chunk"]
     volumes:
       - chunk3-data:/data/chunk
@@ -39,8 +39,8 @@ services:
 
   meta-1:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     depends_on: [chunk-1, chunk-2, chunk-3]
     command:
       - "meta-node"
@@ -71,8 +71,8 @@ services:
 
   meta-2:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     depends_on: [chunk-1, chunk-2, chunk-3]
     command:
       - "meta-node"
@@ -100,8 +100,8 @@ services:
 
   meta-3:
     build:
-      context: ../..
-      dockerfile: graftfs/deploy/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     depends_on: [chunk-1, chunk-2, chunk-3]
     command:
       - "meta-node"
