@@ -17,6 +17,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+type ChunkReplicaList = Vec<(ChunkDigest, Vec<ChunkNodeId>)>;
+type FileExtentsPayload = (Inode, Vec<Extent>, ChunkReplicaList);
+type ResolvedFileExtents = (
+    GroupId,
+    Inode,
+    Vec<Extent>,
+    HashMap<ChunkDigest, Vec<ChunkNodeId>>,
+);
+
 /// Client configuration builder (Builder pattern).
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -245,11 +254,35 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         Ok((cur, leaf))
     }
 
+    /// Caches a newly returned inode and dentry, optionally invalidating any cached extents for `invalidate_path`.
+    fn cache_inode_response(
+        &self,
+        parent: InodeId,
+        name: &str,
+        op_name: &str,
+        resp: MetaResponse,
+        invalidate_path: Option<&str>,
+    ) -> FsResult<Inode> {
+        match resp {
+            MetaResponse::Inode(inode) => {
+                self.cache.put_dentry(parent, name, inode.ino);
+                self.cache.put_inode(&inode);
+                if let Some(path) = invalidate_path {
+                    self.cache.invalidate_extents(path);
+                }
+                Ok(inode)
+            }
+            other => Err(FsError::Internal(format!(
+                "unexpected {op_name}: {other:?}"
+            ))),
+        }
+    }
+
     /// Creates a directory at `path` (parent must exist).
     pub async fn mkdir(&self, path: &str) -> FsResult<Inode> {
         let (parent, name) = self.resolve_parent(path).await?;
         let gid = self.group_for_ino(parent).await?;
-        match self
+        let resp = self
             .write_cmd(
                 gid,
                 MetaCommand::Mkdir {
@@ -259,15 +292,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                     now_ns: Self::now_ns(),
                 },
             )
-            .await?
-        {
-            MetaResponse::Inode(inode) => {
-                self.cache.put_dentry(parent, &name, inode.ino);
-                self.cache.put_inode(&inode);
-                Ok(inode)
-            }
-            other => Err(FsError::Internal(format!("unexpected mkdir: {other:?}"))),
-        }
+            .await?;
+        self.cache_inode_response(parent, &name, "mkdir", resp, None)
     }
 
     /// Recursively creates directories along `path` (like `mkdir -p`).
@@ -368,7 +394,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         let gid = self.group_for_ino(parent).await?;
 
         if data.len() <= INLINE_THRESHOLD {
-            match self
+            let resp = self
                 .write_cmd(
                     gid,
                     MetaCommand::PutInline {
@@ -379,20 +405,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                         now_ns: Self::now_ns(),
                     },
                 )
-                .await?
-            {
-                MetaResponse::Inode(inode) => {
-                    self.cache.put_dentry(parent, &name, inode.ino);
-                    self.cache.put_inode(&inode);
-                    self.cache.invalidate_extents(path);
-                    return Ok(inode);
-                }
-                other => {
-                    return Err(FsError::Internal(format!(
-                        "unexpected put_inline: {other:?}"
-                    )));
-                }
-            }
+                .await?;
+            return self.cache_inode_response(parent, &name, "put_inline", resp, Some(path));
         }
 
         // Ensure regular inode exists (create if missing) and capture current generation.
@@ -483,7 +497,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
             final_extents.push(ew);
         }
 
-        match self
+        let resp = self
             .write_cmd(
                 gid,
                 MetaCommand::CommitExtents {
@@ -495,18 +509,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                     now_ns: Self::now_ns(),
                 },
             )
-            .await?
-        {
-            MetaResponse::Inode(updated) => {
-                self.cache.put_dentry(parent, &name, updated.ino);
-                self.cache.put_inode(&updated);
-                self.cache.invalidate_extents(path);
-                Ok(updated)
-            }
-            other => Err(FsError::Internal(format!(
-                "unexpected commit_extents: {other:?}"
-            ))),
-        }
+            .await?;
+        self.cache_inode_response(parent, &name, "commit_extents", resp, Some(path))
     }
 
     async fn upload_chunk_to_replicas(
@@ -563,100 +567,103 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         self.read_range(path, 0, u64::MAX).await
     }
 
+    fn parse_file_extents(op_name: &str, resp: MetaReadResponse) -> FsResult<FileExtentsPayload> {
+        match resp {
+            MetaReadResponse::FileExtents {
+                inode,
+                extents,
+                chunk_replicas,
+            } => Ok((inode, extents, chunk_replicas)),
+            other => Err(FsError::Internal(format!(
+                "unexpected {op_name}: {other:?}"
+            ))),
+        }
+    }
+
+    async fn resolve_file_extents(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> FsResult<ResolvedFileExtents> {
+        if let Some(cached) = self.cache.get_file_extents(path) {
+            return Ok(cached);
+        }
+
+        let cache_enabled = !self.config.cache_ttl.is_zero();
+        let (fetch_offset, fetch_len) = if cache_enabled {
+            (0, u64::MAX)
+        } else {
+            (offset, len)
+        };
+        let root_gid = self.group_for_ino(ROOT_INODE).await?;
+        let fast = self
+            .read_query(
+                root_gid,
+                self.config.read_mode,
+                MetaReadRequest::ResolveAndGetExtents {
+                    path: path.to_string(),
+                    offset: fetch_offset,
+                    len: fetch_len,
+                },
+            )
+            .await;
+
+        let (gid, inode, extents, chunk_replicas) = match fast {
+            Ok(resp) => {
+                let (inode, extents, replicas) =
+                    Self::parse_file_extents("resolve_and_get_extents", resp)?;
+                (root_gid, inode, extents, replicas)
+            }
+            Err(FsError::NotFound(_)) | Err(FsError::GroupNotFound(_)) => {
+                let (parent, name) = self.resolve_parent(path).await?;
+                let gid = self.group_for_ino(parent).await?;
+                let inode = self.lookup_child(parent, &name).await?;
+                if inode.kind == FileKind::Directory {
+                    return Err(FsError::IsADirectory(path.to_string()));
+                }
+                let resp = self
+                    .read_query(
+                        gid,
+                        self.config.read_mode,
+                        MetaReadRequest::GetExtents {
+                            ino: inode.ino,
+                            offset: fetch_offset,
+                            len: fetch_len,
+                        },
+                    )
+                    .await?;
+                let (inode, extents, replicas) = Self::parse_file_extents("get_extents", resp)?;
+                (gid, inode, extents, replicas)
+            }
+            Err(e) => return Err(e),
+        };
+
+        if inode.kind == FileKind::Directory {
+            return Err(FsError::IsADirectory(path.to_string()));
+        }
+        let replica_map: HashMap<ChunkDigest, Vec<ChunkNodeId>> =
+            chunk_replicas.into_iter().collect();
+        if cache_enabled {
+            self.cache.put_file_extents(
+                path,
+                gid,
+                inode.clone(),
+                extents.clone(),
+                replica_map.clone(),
+            );
+        }
+        Ok((gid, inode, extents, replica_map))
+    }
+
     /// Reads byte range `[offset, offset + len)` from `path` using hedged sub-block chunk reads.
     pub async fn read_range(&self, path: &str, offset: u64, len: u64) -> FsResult<Vec<u8>> {
         if path.split('/').all(|p| p.is_empty() || p == ".") {
             return Err(FsError::IsADirectory(path.to_string()));
         }
 
-        let cache_enabled = !self.config.cache_ttl.is_zero();
-        let (gid, meta_inode, extents, replica_map): (
-            GroupId,
-            Inode,
-            Vec<Extent>,
-            HashMap<ChunkDigest, Vec<ChunkNodeId>>,
-        ) = if let Some(cached) = self.cache.get_file_extents(path) {
-            cached
-        } else {
-            let (fetch_offset, fetch_len) = if cache_enabled {
-                (0, u64::MAX)
-            } else {
-                (offset, len)
-            };
-            let root_gid = self.group_for_ino(ROOT_INODE).await?;
-            let fast = self
-                .read_query(
-                    root_gid,
-                    self.config.read_mode,
-                    MetaReadRequest::ResolveAndGetExtents {
-                        path: path.to_string(),
-                        offset: fetch_offset,
-                        len: fetch_len,
-                    },
-                )
-                .await;
-
-            let (gid, inode, extents, chunk_replicas) = match fast {
-                Ok(MetaReadResponse::FileExtents {
-                    inode,
-                    extents,
-                    chunk_replicas,
-                }) => (root_gid, inode, extents, chunk_replicas),
-                Ok(other) => {
-                    return Err(FsError::Internal(format!(
-                        "unexpected resolve_and_get_extents: {other:?}"
-                    )));
-                }
-                Err(FsError::NotFound(_)) | Err(FsError::GroupNotFound(_)) => {
-                    let (parent, name) = self.resolve_parent(path).await?;
-                    let gid = self.group_for_ino(parent).await?;
-                    let inode = self.lookup_child(parent, &name).await?;
-                    if inode.kind == FileKind::Directory {
-                        return Err(FsError::IsADirectory(path.to_string()));
-                    }
-                    match self
-                        .read_query(
-                            gid,
-                            self.config.read_mode,
-                            MetaReadRequest::GetExtents {
-                                ino: inode.ino,
-                                offset: fetch_offset,
-                                len: fetch_len,
-                            },
-                        )
-                        .await?
-                    {
-                        MetaReadResponse::FileExtents {
-                            inode,
-                            extents,
-                            chunk_replicas,
-                        } => (gid, inode, extents, chunk_replicas),
-                        other => {
-                            return Err(FsError::Internal(format!(
-                                "unexpected get_extents: {other:?}"
-                            )));
-                        }
-                    }
-                }
-                Err(e) => return Err(e),
-            };
-
-            if inode.kind == FileKind::Directory {
-                return Err(FsError::IsADirectory(path.to_string()));
-            }
-            let replica_map: HashMap<ChunkDigest, Vec<ChunkNodeId>> =
-                chunk_replicas.into_iter().collect();
-            if cache_enabled {
-                self.cache.put_file_extents(
-                    path,
-                    gid,
-                    inode.clone(),
-                    extents.clone(),
-                    replica_map.clone(),
-                );
-            }
-            (gid, inode, extents, replica_map)
-        };
+        let (gid, meta_inode, extents, replica_map) =
+            self.resolve_file_extents(path, offset, len).await?;
 
         if offset >= meta_inode.size || len == 0 {
             return Ok(Vec::new());
@@ -987,7 +994,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         let src = self.resolve_path(src_path).await?;
         let (dst_parent, dst_name) = self.resolve_parent(dst_path).await?;
         let gid = self.group_for_ino(dst_parent).await?;
-        match self
+        let resp = self
             .write_cmd(
                 gid,
                 MetaCommand::CowClone {
@@ -997,18 +1004,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                     now_ns: Self::now_ns(),
                 },
             )
-            .await?
-        {
-            MetaResponse::Inode(inode) => {
-                self.cache.put_dentry(dst_parent, &dst_name, inode.ino);
-                self.cache.put_inode(&inode);
-                self.cache.invalidate_extents(dst_path);
-                Ok(inode)
-            }
-            other => Err(FsError::Internal(format!(
-                "unexpected cow_clone: {other:?}"
-            ))),
-        }
+            .await?;
+        self.cache_inode_response(dst_parent, &dst_name, "cow_clone", resp, Some(dst_path))
     }
 
     /// Creates an $O(1)$ immutable CoW snapshot of directory `src_dir_path` at `dst_path`.
@@ -1016,7 +1013,7 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
         let src = self.resolve_path(src_dir_path).await?;
         let (dst_parent, dst_name) = self.resolve_parent(dst_path).await?;
         let gid = self.group_for_ino(dst_parent).await?;
-        match self
+        let resp = self
             .write_cmd(
                 gid,
                 MetaCommand::SnapshotDir {
@@ -1026,18 +1023,8 @@ impl<M: MetadataTransport + 'static, C: ChunkTransport + 'static> GraftFsClient<
                     now_ns: Self::now_ns(),
                 },
             )
-            .await?
-        {
-            MetaResponse::Inode(inode) => {
-                self.cache.put_dentry(dst_parent, &dst_name, inode.ino);
-                self.cache.put_inode(&inode);
-                self.cache.invalidate_extents(dst_path);
-                Ok(inode)
-            }
-            other => Err(FsError::Internal(format!(
-                "unexpected snapshot_dir: {other:?}"
-            ))),
-        }
+            .await?;
+        self.cache_inode_response(dst_parent, &dst_name, "snapshot_dir", resp, Some(dst_path))
     }
 
     /// Fetches summary statistics for `group_id`.

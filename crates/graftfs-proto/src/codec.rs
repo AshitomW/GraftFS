@@ -113,9 +113,10 @@ pub fn lz4_compress_block(src: &[u8]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(src.len() / 2 + 16);
-    let mut table = vec![u32::MAX; HASH_SIZE];
+    let mut table = [u32::MAX; HASH_SIZE];
     let mut anchor = 0usize;
     let mut pos = 0usize;
+    let mut search_match_nb = 1usize << 6;
     let match_limit = src.len().saturating_sub(LAST_LITERALS);
 
     while pos + MIN_MATCH <= match_limit {
@@ -131,12 +132,33 @@ pub fn lz4_compress_block(src: &[u8]) -> Vec<u8> {
             && read_u32_le(src, candidate) == Some(cur_u32);
 
         if !valid_match {
-            pos += 1;
+            let step = search_match_nb >> 6;
+            search_match_nb += 1;
+            pos += step;
             continue;
         }
+        search_match_nb = 1usize << 6;
 
-        // Extend match forward while respecting `match_limit`.
+        // Word-at-a-time match extension while respecting `match_limit`.
         let mut match_len = MIN_MATCH;
+        while pos + match_len + 8 <= match_limit {
+            let (Some(a), Some(b)) = (
+                src.get(candidate + match_len..candidate + match_len + 8),
+                src.get(pos + match_len..pos + match_len + 8),
+            ) else {
+                break;
+            };
+            let (Ok(aa), Ok(bb)) = (<[u8; 8]>::try_from(a), <[u8; 8]>::try_from(b)) else {
+                break;
+            };
+            let diff = u64::from_le_bytes(aa) ^ u64::from_le_bytes(bb);
+            if diff == 0 {
+                match_len += 8;
+            } else {
+                match_len += (diff.trailing_zeros() >> 3) as usize;
+                break;
+            }
+        }
         while pos + match_len < match_limit
             && src.get(candidate + match_len) == src.get(pos + match_len)
         {

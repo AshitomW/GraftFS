@@ -1,8 +1,6 @@
-//! Lexicographically sortable keyspace encoding (Repository pattern) for `FsMetadataStateMachine`.
+//! Typed in-memory keyspace repository backing `FsMetadataStateMachine`.
 
 use graftfs_proto::{ChunkDigest, ChunkMeta, CrossShardTxnState, Dentry, Extent, Inode, InodeId};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -13,20 +11,35 @@ const PREFIX_CHUNK: u8 = 0x04;
 const PREFIX_TXN: u8 = 0x06;
 const PREFIX_SYS: u8 = 0x07;
 
-const SYS_NEXT_INO: &[u8] = b"next_ino";
-const SYS_GC_EPOCH: &[u8] = b"gc_epoch";
-
-/// Deterministic key-value repository backing `FsMetadataStateMachine`.
-#[derive(Debug, Clone, Default)]
+/// Deterministic typed metadata repository backing `FsMetadataStateMachine`.
+#[derive(Debug, Clone)]
 pub struct MetaKeySpace {
-    pub(crate) map: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(crate) inodes: BTreeMap<InodeId, Inode>,
+    pub(crate) dentries: BTreeMap<InodeId, BTreeMap<String, Dentry>>,
+    pub(crate) extents: BTreeMap<InodeId, BTreeMap<u64, Extent>>,
+    pub(crate) chunks: BTreeMap<ChunkDigest, ChunkMeta>,
+    pub(crate) txns: BTreeMap<u64, CrossShardTxnState>,
+    pub(crate) next_ino: InodeId,
+    pub(crate) gc_epoch: u64,
+}
+
+impl Default for MetaKeySpace {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MetaKeySpace {
     /// Creates an empty metadata keyspace.
     pub fn new() -> Self {
         Self {
-            map: BTreeMap::new(),
+            inodes: BTreeMap::new(),
+            dentries: BTreeMap::new(),
+            extents: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            txns: BTreeMap::new(),
+            next_ino: 2,
+            gc_epoch: 1,
         }
     }
 
@@ -96,165 +109,209 @@ impl MetaKeySpace {
         k
     }
 
-    fn get_typed<T: DeserializeOwned>(&self, key: &[u8]) -> Option<T> {
-        self.map
-            .get(key)
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-    }
-
-    fn put_typed<T: Serialize>(&mut self, key: Vec<u8>, value: &T) {
-        if let Ok(bytes) = serde_json::to_vec(value) {
-            self.map.insert(key, bytes);
-        }
-    }
-
-    fn prefix_range(&self, prefix: &[u8]) -> Vec<(&[u8], &[u8])> {
-        let mut end = prefix.to_vec();
-        let mut carried = false;
-        for b in end.iter_mut().rev() {
-            if *b < u8::MAX {
-                *b += 1;
-                carried = true;
-                break;
-            }
-            *b = 0;
-        }
-        let upper = if carried {
-            Bound::Excluded(end.as_slice())
-        } else {
-            Bound::Unbounded
-        };
-        self.map
-            .range::<[u8], _>((Bound::Included(prefix), upper))
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
-            .collect()
-    }
-
     /// Fetches an inode by ID.
     pub fn get_inode(&self, ino: InodeId) -> Option<Inode> {
-        self.get_typed(&Self::inode_key(ino))
+        self.inodes.get(&ino).cloned()
+    }
+
+    /// Returns a borrowed reference to an inode by ID.
+    pub fn get_inode_ref(&self, ino: InodeId) -> Option<&Inode> {
+        self.inodes.get(&ino)
     }
 
     /// Inserts or updates an inode.
     pub fn put_inode(&mut self, inode: &Inode) {
-        self.put_typed(Self::inode_key(inode.ino), inode);
+        self.inodes.insert(inode.ino, inode.clone());
     }
 
     /// Deletes an inode.
     pub fn delete_inode(&mut self, ino: InodeId) {
-        self.map.remove(&Self::inode_key(ino));
+        self.inodes.remove(&ino);
     }
 
     /// Fetches a directory entry.
     pub fn get_dentry(&self, parent: InodeId, name: &str) -> Option<Dentry> {
-        self.get_typed(&Self::dentry_key(parent, name))
+        self.dentries.get(&parent)?.get(name).cloned()
     }
 
     /// Inserts or updates a directory entry.
     pub fn put_dentry(&mut self, dentry: &Dentry) {
-        self.put_typed(Self::dentry_key(dentry.parent_ino, &dentry.name), dentry);
+        self.dentries
+            .entry(dentry.parent_ino)
+            .or_default()
+            .insert(dentry.name.clone(), dentry.clone());
     }
 
-    /// Deletes a directory entry.
+    /// Deletes a directory entry and prunes empty directory maps.
     pub fn delete_dentry(&mut self, parent: InodeId, name: &str) {
-        self.map.remove(&Self::dentry_key(parent, name));
+        if let Some(dir) = self.dentries.get_mut(&parent) {
+            dir.remove(name);
+            if dir.is_empty() {
+                self.dentries.remove(&parent);
+            }
+        }
+    }
+
+    /// Returns `true` when directory `parent` has no child entries in `O(1)` time.
+    pub fn is_dir_empty(&self, parent: InodeId) -> bool {
+        self.dentries.get(&parent).is_none_or(BTreeMap::is_empty)
     }
 
     /// Lists all directory entries under `parent` in lexicographical order.
     pub fn list_dentries(&self, parent: InodeId) -> Vec<Dentry> {
-        let prefix = Self::dentry_prefix(parent);
-        self.prefix_range(&prefix)
-            .into_iter()
-            .filter_map(|(_, v)| serde_json::from_slice::<Dentry>(v).ok())
-            .collect()
+        self.dentries
+            .get(&parent)
+            .map(|dir| dir.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns a bounded page of directory entries after `cursor` plus `has_more`.
+    pub fn list_dentries_page(
+        &self,
+        parent: InodeId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> (Vec<Dentry>, bool) {
+        let Some(dir) = self.dentries.get(&parent) else {
+            return (Vec::new(), false);
+        };
+        let max = limit.max(1);
+        let mut entries = Vec::with_capacity(max.min(dir.len()));
+        let mut iter = match cursor {
+            Some(c) => dir.range::<str, _>((Bound::Excluded(c), Bound::Unbounded)),
+            None => dir.range::<str, _>(..),
+        };
+        for (_, dentry) in iter.by_ref().take(max) {
+            entries.push(dentry.clone());
+        }
+        let has_more = iter.next().is_some();
+        (entries, has_more)
     }
 
     /// Inserts or updates an extent.
     pub fn put_extent(&mut self, ino: InodeId, extent: &Extent) {
-        self.put_typed(Self::extent_key(ino, extent.file_offset), extent);
+        self.extents
+            .entry(ino)
+            .or_default()
+            .insert(extent.file_offset, extent.clone());
     }
 
     /// Deletes an extent at `(ino, file_offset)`.
     pub fn delete_extent(&mut self, ino: InodeId, file_offset: u64) {
-        self.map.remove(&Self::extent_key(ino, file_offset));
+        if let Some(map) = self.extents.get_mut(&ino) {
+            map.remove(&file_offset);
+            if map.is_empty() {
+                self.extents.remove(&ino);
+            }
+        }
+    }
+
+    /// Removes and returns all extents for `ino` in `O(1)` map lookup.
+    pub fn delete_all_extents(&mut self, ino: InodeId) -> Vec<Extent> {
+        self.extents
+            .remove(&ino)
+            .map(|m| m.into_values().collect())
+            .unwrap_or_default()
     }
 
     /// Lists all extents of `ino` ordered by `file_offset`.
     pub fn list_extents(&self, ino: InodeId) -> Vec<Extent> {
-        let prefix = Self::extent_prefix(ino);
-        self.prefix_range(&prefix)
-            .into_iter()
-            .filter_map(|(_, v)| serde_json::from_slice::<Extent>(v).ok())
-            .collect()
+        self.extents
+            .get(&ino)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Lists extents overlapping `[offset, offset + len)` in ascending `file_offset` order.
+    pub fn list_overlapping_extents(&self, ino: InodeId, offset: u64, len: u64) -> Vec<Extent> {
+        let Some(map) = self.extents.get(&ino) else {
+            return Vec::new();
+        };
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(len);
+        let mut out = Vec::new();
+        for (&file_off, ext) in map.range(..end) {
+            if file_off.saturating_add(ext.len) > offset {
+                out.push(ext.clone());
+            }
+        }
+        out
     }
 
     /// Fetches chunk metadata by digest.
     pub fn get_chunk(&self, digest: &ChunkDigest) -> Option<ChunkMeta> {
-        self.get_typed(&Self::chunk_key(digest))
+        self.chunks.get(digest).cloned()
+    }
+
+    /// Returns a borrowed reference to chunk metadata by digest.
+    pub fn get_chunk_ref(&self, digest: &ChunkDigest) -> Option<&ChunkMeta> {
+        self.chunks.get(digest)
     }
 
     /// Inserts or updates chunk metadata.
     pub fn put_chunk(&mut self, digest: &ChunkDigest, meta: &ChunkMeta) {
-        self.put_typed(Self::chunk_key(digest), meta);
+        self.chunks.insert(*digest, meta.clone());
     }
 
     /// Deletes chunk metadata.
     pub fn delete_chunk(&mut self, digest: &ChunkDigest) {
-        self.map.remove(&Self::chunk_key(digest));
+        self.chunks.remove(digest);
+    }
+
+    /// Iterates all chunk metadata entries without cloning.
+    pub fn chunks_iter(&self) -> impl Iterator<Item = (&ChunkDigest, &ChunkMeta)> {
+        self.chunks.iter()
     }
 
     /// Iterates all `(ChunkDigest, ChunkMeta)` entries.
     pub fn list_chunks(&self) -> Vec<(ChunkDigest, ChunkMeta)> {
-        self.prefix_range(&[PREFIX_CHUNK])
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let d: ChunkDigest = k.get(1..33)?.try_into().ok()?;
-                let m: ChunkMeta = serde_json::from_slice(v).ok()?;
-                Some((d, m))
-            })
-            .collect()
+        self.chunks.iter().map(|(&d, m)| (d, m.clone())).collect()
     }
 
     /// Fetches a cross-shard transaction record.
     pub fn get_txn(&self, txn_id: u64) -> Option<CrossShardTxnState> {
-        self.get_typed(&Self::txn_key(txn_id))
+        self.txns.get(&txn_id).cloned()
     }
 
     /// Persists a cross-shard transaction record.
     pub fn put_txn(&mut self, txn: &CrossShardTxnState) {
-        self.put_typed(Self::txn_key(txn.txn_id), txn);
+        self.txns.insert(txn.txn_id, txn.clone());
+    }
+
+    /// Iterates all cross-shard transaction records without allocating a `Vec`.
+    pub fn txns_iter(&self) -> impl Iterator<Item = &CrossShardTxnState> {
+        self.txns.values()
     }
 
     /// Lists all active cross-shard transactions.
     pub fn list_txns(&self) -> Vec<CrossShardTxnState> {
-        self.prefix_range(&[PREFIX_TXN])
-            .into_iter()
-            .filter_map(|(_, v)| serde_json::from_slice(v).ok())
-            .collect()
+        self.txns.values().cloned().collect()
     }
 
-    /// Counts all inodes currently stored.
+    /// Counts all inodes currently stored in `O(1)` time.
     pub fn inode_count(&self) -> usize {
-        self.prefix_range(&[PREFIX_INODE]).len()
+        self.inodes.len()
     }
 
     /// Reads the monotonic `next_ino` counter.
     pub fn next_ino(&self) -> u64 {
-        self.get_typed(&Self::sys_key(SYS_NEXT_INO)).unwrap_or(2)
+        self.next_ino
     }
 
     /// Updates the monotonic `next_ino` counter.
     pub fn set_next_ino(&mut self, val: u64) {
-        self.put_typed(Self::sys_key(SYS_NEXT_INO), &val);
+        self.next_ino = val;
     }
 
     /// Reads the cluster GC epoch counter.
     pub fn gc_epoch(&self) -> u64 {
-        self.get_typed(&Self::sys_key(SYS_GC_EPOCH)).unwrap_or(1)
+        self.gc_epoch
     }
 
     /// Updates the cluster GC epoch counter.
     pub fn set_gc_epoch(&mut self, val: u64) {
-        self.put_typed(Self::sys_key(SYS_GC_EPOCH), &val);
+        self.gc_epoch = val;
     }
 }

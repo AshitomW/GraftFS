@@ -1,5 +1,6 @@
 //! Shared protocol types, errors, compression codecs, and binary wire framing for GraftFS.
 
+pub mod b64;
 pub mod codec;
 pub mod error;
 pub mod types;

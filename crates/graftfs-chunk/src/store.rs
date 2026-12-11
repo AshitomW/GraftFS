@@ -1,7 +1,8 @@
 //! Sharded disk-backed chunk store with atomic writes, epoch-guarded GC, and bit-rot scrubbing.
 
 use crate::container::{
-    encode_chunk_with_digest, read_full_from_file, read_range_from_file, verify_full_file,
+    ParsedContainerMeta, encode_chunk_with_digest, parse_container_meta,
+    parse_container_meta_from_bytes, read_full_from_file, read_range_with_meta, verify_full_file,
 };
 use bytes::Bytes;
 use graft_blob::{compute_sha256, digest_to_hex, hex_to_digest};
@@ -9,10 +10,12 @@ use graftfs_proto::{ChunkDigest, DEFAULT_SUBBLOCK_SIZE, FsError, FsResult};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const MAX_META_CACHE: usize = 4096;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary produced by [`DiskChunkStore::scrub_all`].
@@ -30,6 +33,7 @@ pub struct DiskChunkStore {
     quarantine_dir: PathBuf,
     current_epoch: AtomicU64,
     touch_epochs: Mutex<HashMap<ChunkDigest, u64>>,
+    meta_cache: Mutex<HashMap<ChunkDigest, Arc<ParsedContainerMeta>>>,
     capacity_bytes: u64,
     used_bytes: AtomicU64,
 }
@@ -55,9 +59,18 @@ impl DiskChunkStore {
             quarantine_dir,
             current_epoch: AtomicU64::new(1),
             touch_epochs: Mutex::new(HashMap::new()),
+            meta_cache: Mutex::new(HashMap::new()),
             capacity_bytes,
             used_bytes: AtomicU64::new(initial_used),
         })
+    }
+
+    fn cache_meta(&self, digest: ChunkDigest, meta: Arc<ParsedContainerMeta>) {
+        let mut cache = self.meta_cache.lock();
+        if cache.len() >= MAX_META_CACHE {
+            cache.clear();
+        }
+        cache.insert(digest, meta);
     }
 
     /// Updates the store's observed cluster GC epoch.
@@ -126,23 +139,34 @@ impl DiskChunkStore {
         let parent = final_path
             .parent()
             .ok_or_else(|| FsError::Io("invalid chunk parent path".into()))?;
-        fs::create_dir_all(parent)?;
-
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
 
-        {
-            let mut file = OpenOptions::new()
+        let open_tmp = |path: &Path| {
+            OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .open(&tmp_path)?;
-            file.write_all(&container_bytes)?;
-            file.sync_data()?;
-        }
+                .open(path)
+        };
+        let mut file = match open_tmp(&tmp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                open_tmp(&tmp_path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        file.write_all(&container_bytes)?;
+        file.sync_data()?;
+        drop(file);
 
         fs::rename(&tmp_path, &final_path)?;
         self.used_bytes.fetch_add(container_len, Ordering::Relaxed);
+        if let Ok(meta) = parse_container_meta_from_bytes(&container_bytes, &computed) {
+            self.cache_meta(computed, Arc::new(meta));
+        }
         if let Ok(dir_handle) = File::open(parent) {
             let _ = dir_handle.sync_all();
         }
@@ -158,15 +182,25 @@ impl DiskChunkStore {
         len: Option<u64>,
     ) -> FsResult<Option<Bytes>> {
         let path = self.chunk_path(digest);
-        if !path.exists() {
-            return Ok(None);
-        }
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
 
-        let mut file = File::open(&path)?;
         let bytes = if offset == 0 && len.is_none() {
             read_full_from_file(&mut file, digest)?
         } else {
-            read_range_from_file(&mut file, digest, offset, len)?
+            let cached = self.meta_cache.lock().get(digest).cloned();
+            let meta = match cached {
+                Some(m) => m,
+                None => {
+                    let parsed = Arc::new(parse_container_meta(&mut file, digest)?);
+                    self.cache_meta(*digest, parsed.clone());
+                    parsed
+                }
+            };
+            read_range_with_meta(&mut file, &meta, offset, len)?
         };
         Ok(Some(Bytes::from(bytes)))
     }
@@ -200,6 +234,7 @@ impl DiskChunkStore {
         let removed_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         fs::remove_file(path)?;
         self.sub_used_bytes(removed_len);
+        self.meta_cache.lock().remove(digest);
         touches.remove(digest);
         Ok(true)
     }
@@ -232,6 +267,7 @@ impl DiskChunkStore {
                 if fs::rename(&path, quarantine_path).is_ok() {
                     self.sub_used_bytes(removed_len);
                 }
+                self.meta_cache.lock().remove(&digest);
                 report.corrupt_digests.push(digest);
             }
         }

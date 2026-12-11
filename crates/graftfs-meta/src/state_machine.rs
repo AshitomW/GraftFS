@@ -10,10 +10,7 @@ use graftfs_proto::{
     ROOT_INODE,
 };
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
-
-const SNAP_MAGIC: [u8; 2] = *b"GM";
-const SNAP_VERSION: u8 = 1;
+use std::collections::HashSet;
 
 /// Replicated filesystem metadata state machine supporting inline small files,
 /// chunked extents, CoW clones/snapshots, two-phase epoch GC, and cross-shard 2PC rename.
@@ -65,7 +62,7 @@ impl FsMetadataStateMachine {
     }
 
     fn is_dentry_locked(&self, parent: InodeId, name: &str) -> bool {
-        self.ks.list_txns().into_iter().any(|txn| {
+        self.ks.txns_iter().any(|txn| {
             txn.phase == CrossShardTxnPhase::Prepared
                 && txn.src_parent == parent
                 && txn.src_name == name
@@ -73,24 +70,25 @@ impl FsMetadataStateMachine {
     }
 
     fn bump_chunk_ref(&mut self, digest: ChunkDigest, raw_size: u32, replicas: &[ChunkNodeId]) {
-        let updated = match self.ks.get_chunk(&digest) {
-            Some(mut meta) => {
-                meta.refcount = meta.refcount.saturating_add(1);
-                meta.state = ChunkState::Live;
-                meta.quarantined_epoch = None;
-                meta.quarantined_at_ns = None;
-                if meta.replicas.is_empty() && !replicas.is_empty() {
-                    meta.replicas = replicas.to_vec();
-                } else {
-                    for &r in replicas {
-                        if !meta.replicas.contains(&r) {
-                            meta.replicas.push(r);
-                        }
+        if let Some(meta) = self.ks.chunks.get_mut(&digest) {
+            meta.refcount = meta.refcount.saturating_add(1);
+            meta.state = ChunkState::Live;
+            meta.quarantined_epoch = None;
+            meta.quarantined_at_ns = None;
+            if meta.replicas.is_empty() && !replicas.is_empty() {
+                meta.replicas = replicas.to_vec();
+            } else {
+                for &r in replicas {
+                    if !meta.replicas.contains(&r) {
+                        meta.replicas.push(r);
                     }
                 }
-                meta
             }
-            None => ChunkMeta {
+            return;
+        }
+        self.ks.put_chunk(
+            &digest,
+            &ChunkMeta {
                 raw_size,
                 refcount: 1,
                 replicas: replicas.to_vec(),
@@ -98,27 +96,24 @@ impl FsMetadataStateMachine {
                 quarantined_epoch: None,
                 quarantined_at_ns: None,
             },
-        };
-        self.ks.put_chunk(&digest, &updated);
+        );
     }
 
     fn drop_chunk_ref(&mut self, digest: ChunkDigest, now_ns: u64) {
-        let Some(mut meta) = self.ks.get_chunk(&digest) else {
-            return;
-        };
-        meta.refcount = meta.refcount.saturating_sub(1);
-        if meta.refcount == 0 {
-            meta.state = ChunkState::Quarantined;
-            meta.quarantined_epoch = Some(self.ks.gc_epoch());
-            meta.quarantined_at_ns = Some(now_ns);
+        let gc_epoch = self.ks.gc_epoch();
+        if let Some(meta) = self.ks.chunks.get_mut(&digest) {
+            meta.refcount = meta.refcount.saturating_sub(1);
+            if meta.refcount == 0 {
+                meta.state = ChunkState::Quarantined;
+                meta.quarantined_epoch = Some(gc_epoch);
+                meta.quarantined_at_ns = Some(now_ns);
+            }
         }
-        self.ks.put_chunk(&digest, &meta);
     }
 
     fn delete_file_extents(&mut self, ino: InodeId, now_ns: u64) {
-        let extents = self.ks.list_extents(ino);
+        let extents = self.ks.delete_all_extents(ino);
         for ext in extents {
-            self.ks.delete_extent(ino, ext.file_offset);
             self.drop_chunk_ref(ext.chunk_digest, now_ns);
         }
     }
@@ -382,7 +377,7 @@ impl FsMetadataStateMachine {
                 if dentry.kind != FileKind::Directory {
                     return Err(FsError::NotADirectory(name));
                 }
-                if !self.ks.list_dentries(dentry.child_ino).is_empty() {
+                if !self.ks.is_dir_empty(dentry.child_ino) {
                     return Err(FsError::NotEmpty(name));
                 }
                 self.ks.delete_dentry(parent, &name);
@@ -426,7 +421,7 @@ impl FsMetadataStateMachine {
 
                 if let Some(existing_dst) = self.ks.get_dentry(dst_parent, &dst_name) {
                     if existing_dst.kind == FileKind::Directory {
-                        if !self.ks.list_dentries(existing_dst.child_ino).is_empty() {
+                        if !self.ks.is_dir_empty(existing_dst.child_ino) {
                             return Err(FsError::NotEmpty(dst_name));
                         }
                         self.ks.delete_inode(existing_dst.child_ino);
@@ -823,9 +818,12 @@ impl FsMetadataStateMachine {
         self.ks.put_inode(&clone);
 
         for ext in self.ks.list_extents(src.ino) {
-            if let Some(cm) = self.ks.get_chunk(&ext.chunk_digest) {
-                let reps = cm.replicas.clone();
-                self.bump_chunk_ref(ext.chunk_digest, cm.raw_size, &reps);
+            let chunk_info = self
+                .ks
+                .get_chunk_ref(&ext.chunk_digest)
+                .map(|cm| (cm.raw_size, cm.replicas.clone()));
+            if let Some((raw_size, reps)) = chunk_info {
+                self.bump_chunk_ref(ext.chunk_digest, raw_size, &reps);
             }
             self.ks.put_extent(new_ino, &ext);
         }
@@ -909,23 +907,14 @@ impl FsMetadataStateMachine {
     }
 
     fn build_file_extents(&self, inode: Inode, offset: u64, len: u64) -> MetaReadResponse {
-        let end = offset.saturating_add(len);
-        let extents: Vec<Extent> = self
-            .ks
-            .list_extents(inode.ino)
-            .into_iter()
-            .filter(|e| {
-                let e_end = e.file_offset.saturating_add(e.len);
-                e_end > offset && e.file_offset < end
-            })
-            .collect();
+        let extents = self.ks.list_overlapping_extents(inode.ino, offset, len);
         let mut seen = HashSet::with_capacity(extents.len());
         let mut chunk_replicas = Vec::with_capacity(extents.len());
         for ext in &extents {
             if seen.insert(ext.chunk_digest)
-                && let Some(cm) = self.ks.get_chunk(&ext.chunk_digest)
+                && let Some(cm) = self.ks.get_chunk_ref(&ext.chunk_digest)
             {
-                chunk_replicas.push((ext.chunk_digest, cm.replicas));
+                chunk_replicas.push((ext.chunk_digest, cm.replicas.clone()));
             }
         }
         MetaReadResponse::FileExtents {
@@ -960,7 +949,7 @@ impl FsMetadataStateMachine {
                 cursor,
                 limit,
             } => {
-                let Some(dir) = self.ks.get_inode(*dir_ino) else {
+                let Some(dir) = self.ks.get_inode_ref(*dir_ino) else {
                     return MetaReadResponse::Err(FsError::NotFound(format!("dir {dir_ino}")));
                 };
                 if dir.kind != FileKind::Directory {
@@ -968,18 +957,9 @@ impl FsMetadataStateMachine {
                         "inode {dir_ino}"
                     )));
                 }
-                let mut entries: Vec<Dentry> = self
-                    .ks
-                    .list_dentries(*dir_ino)
-                    .into_iter()
-                    .filter(|d| match cursor {
-                        Some(c) => d.name.as_str() > c.as_str(),
-                        None => true,
-                    })
-                    .collect();
-                let max = (*limit).max(1);
-                let has_more = entries.len() > max;
-                entries.truncate(max);
+                let (entries, has_more) =
+                    self.ks
+                        .list_dentries_page(*dir_ino, cursor.as_deref(), *limit);
                 MetaReadResponse::Entries { entries, has_more }
             }
             MetaReadRequest::GetExtents { ino, offset, len } => {
@@ -1004,8 +984,7 @@ impl FsMetadataStateMachine {
             } => {
                 let list = self
                     .ks
-                    .list_chunks()
-                    .into_iter()
+                    .chunks_iter()
                     .filter(|(_, m)| {
                         if m.state != ChunkState::Live {
                             return false;
@@ -1016,6 +995,7 @@ impl FsMetadataStateMachine {
                         };
                         live_count < *replication_factor
                     })
+                    .map(|(&d, m)| (d, m.clone()))
                     .collect();
                 MetaReadResponse::UnderReplicated(list)
             }
@@ -1026,9 +1006,8 @@ impl FsMetadataStateMachine {
             } => {
                 let list = self
                     .ks
-                    .list_chunks()
-                    .into_iter()
-                    .filter_map(|(digest, m)| {
+                    .chunks_iter()
+                    .filter_map(|(&digest, m)| {
                         if m.state != ChunkState::Quarantined || m.refcount > 0 {
                             return None;
                         }
@@ -1039,7 +1018,7 @@ impl FsMetadataStateMachine {
                                 digest,
                                 epoch: q_epoch,
                                 quarantined_at_ns: q_ns,
-                                replicas: m.replicas,
+                                replicas: m.replicas.clone(),
                             })
                         } else {
                             None
@@ -1049,12 +1028,15 @@ impl FsMetadataStateMachine {
                 MetaReadResponse::ReapableTombstones(list)
             }
             MetaReadRequest::Stats => {
-                let chunks = self.ks.list_chunks();
-                let live_chunk_count = chunks
-                    .iter()
-                    .filter(|(_, m)| m.state == ChunkState::Live)
-                    .count();
-                let quarantined_count = chunks.len() - live_chunk_count;
+                let mut live_chunk_count = 0usize;
+                let mut total_chunks = 0usize;
+                for (_, m) in self.ks.chunks_iter() {
+                    total_chunks += 1;
+                    if m.state == ChunkState::Live {
+                        live_chunk_count += 1;
+                    }
+                }
+                let quarantined_count = total_chunks - live_chunk_count;
                 MetaReadResponse::Stats(MetaShardStats {
                     inode_count: self.ks.inode_count(),
                     live_chunk_count,
@@ -1089,7 +1071,7 @@ impl FsMetadataStateMachine {
 
 impl StateMachine for FsMetadataStateMachine {
     fn apply(&mut self, data: &[u8]) -> Vec<u8> {
-        let resp = match serde_json::from_slice::<MetaCommand>(data) {
+        let resp = match MetaCommand::decode_raft_bytes(data) {
             Ok(cmd) => self.apply_command(cmd),
             Err(e) => MetaResponse::Err(FsError::Wire(format!(
                 "invalid metadata command encoding: {e}"
@@ -1099,89 +1081,19 @@ impl StateMachine for FsMetadataStateMachine {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&SNAP_MAGIC);
-        out.push(SNAP_VERSION);
-        out.extend_from_slice(&(self.ks.map.len() as u32).to_be_bytes());
-        for (k, v) in &self.ks.map {
-            out.extend_from_slice(&(k.len() as u32).to_be_bytes());
-            out.extend_from_slice(k);
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
-            out.extend_from_slice(v);
-        }
-        let crc = crc32fast::hash(&out);
-        out.extend_from_slice(&crc.to_be_bytes());
-        out
+        crate::snapshot::encode_snapshot(&self.ks)
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), String> {
-        if snapshot.len() < 11 {
-            return Err("snapshot truncated".into());
-        }
-        if snapshot[0..2] != SNAP_MAGIC || snapshot[2] != SNAP_VERSION {
-            return Err("invalid metadata snapshot magic/version".into());
-        }
-        let body_end = snapshot.len() - 4;
-        let stored_crc = u32::from_be_bytes(
-            snapshot[body_end..]
-                .try_into()
-                .map_err(|_| "bad crc slice")?,
-        );
-        if crc32fast::hash(&snapshot[..body_end]) != stored_crc {
-            return Err("metadata snapshot CRC32 mismatch".into());
-        }
-
-        let count =
-            u32::from_be_bytes(snapshot[3..7].try_into().map_err(|_| "bad count slice")?) as usize;
-        let mut pos = 7usize;
-        let mut map = BTreeMap::new();
-
-        for _ in 0..count {
-            let klen_bytes: [u8; 4] = snapshot
-                .get(pos..pos + 4)
-                .ok_or("truncated key length")?
-                .try_into()
-                .map_err(|_| "bad klen")?;
-            let klen = u32::from_be_bytes(klen_bytes) as usize;
-            pos += 4;
-
-            let key = snapshot
-                .get(pos..pos + klen)
-                .ok_or("truncated key")?
-                .to_vec();
-            pos += klen;
-
-            let vlen_bytes: [u8; 4] = snapshot
-                .get(pos..pos + 4)
-                .ok_or("truncated val length")?
-                .try_into()
-                .map_err(|_| "bad vlen")?;
-            let vlen = u32::from_be_bytes(vlen_bytes) as usize;
-            pos += 4;
-
-            let val = snapshot
-                .get(pos..pos + vlen)
-                .ok_or("truncated val")?
-                .to_vec();
-            pos += vlen;
-
-            map.insert(key, val);
-        }
-
-        if pos != body_end {
-            return Err("trailing bytes in metadata snapshot".into());
-        }
-
-        self.ks.map = map;
+        self.ks = crate::snapshot::decode_snapshot(snapshot)?;
         Ok(())
     }
 
     fn live_digests(&self) -> HashSet<BlobDigest> {
         self.ks
-            .list_chunks()
-            .into_iter()
+            .chunks_iter()
             .filter(|(_, m)| m.refcount > 0 || m.state == ChunkState::Live)
-            .map(|(d, _)| d)
+            .map(|(&d, _)| d)
             .collect()
     }
 

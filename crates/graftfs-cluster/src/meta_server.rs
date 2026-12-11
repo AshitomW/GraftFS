@@ -166,14 +166,26 @@ impl MetaRpcServer {
             .unwrap_or_else(|e| Self::encode_err(req_id, e))
     }
 
+    fn query_fs_sm(
+        sm: &dyn graft_node::StateMachine,
+        req: &graftfs_proto::MetaReadRequest,
+    ) -> MetaReadResponse {
+        sm.as_any()
+            .downcast_ref::<FsMetadataStateMachine>()
+            .map(|fs| fs.query(req))
+            .unwrap_or_else(|| {
+                MetaReadResponse::Err(FsError::Internal("unexpected state machine type".into()))
+            })
+    }
+
     async fn handle_write(
         graft: &Arc<Mutex<GraftServer>>,
         group_id: GroupId,
         cmd: MetaCommand,
     ) -> MetaWireResponse {
-        let bytes = match serde_json::to_vec(&cmd) {
+        let bytes = match cmd.encode_raft_bytes() {
             Ok(b) => b,
-            Err(e) => return MetaWireResponse::Err(FsError::Wire(e.to_string())),
+            Err(e) => return MetaWireResponse::Err(e),
         };
         match GraftServer::propose_command(graft, group_id, bytes).await {
             Ok((_, resp_bytes)) => match serde_json::from_slice::<MetaResponse>(&resp_bytes) {
@@ -193,29 +205,13 @@ impl MetaRpcServer {
         let res = match mode {
             ReadMode::Linearizable => {
                 GraftServer::read_state_linearizable(graft, group_id, |sm| {
-                    sm.as_any()
-                        .downcast_ref::<FsMetadataStateMachine>()
-                        .map(|fs| fs.query(&req))
-                        .unwrap_or_else(|| {
-                            MetaReadResponse::Err(FsError::Internal(
-                                "unexpected state machine type".into(),
-                            ))
-                        })
+                    Self::query_fs_sm(sm, &req)
                 })
                 .await
             }
             ReadMode::FollowerSnapshot(ts) => {
                 let guard = graft.lock().await;
-                guard.read_state_follower(group_id, ts, |sm| {
-                    sm.as_any()
-                        .downcast_ref::<FsMetadataStateMachine>()
-                        .map(|fs| fs.query(&req))
-                        .unwrap_or_else(|| {
-                            MetaReadResponse::Err(FsError::Internal(
-                                "unexpected state machine type".into(),
-                            ))
-                        })
-                })
+                guard.read_state_follower(group_id, ts, |sm| Self::query_fs_sm(sm, &req))
             }
         };
 

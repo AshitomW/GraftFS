@@ -1,7 +1,7 @@
 //! Core GraftFS types, metadata commands, chunk descriptors, and RPC payloads.
 
 use crate::codec::StorageCodec;
-use crate::error::FsError;
+use crate::error::{FsError, FsResult};
 use graft_core::NodeId;
 use graft_multigroup::{GroupId, RangeDescriptor};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ pub struct Inode {
     /// Modification time in nanoseconds since UNIX epoch.
     pub mtime_ns: u64,
     /// Inline payload present for regular files / symlinks up to [`INLINE_THRESHOLD`].
+    #[serde(with = "crate::b64::opt_vec")]
     pub inline_data: Option<Vec<u8>>,
     /// When `true`, file is frozen as an immutable CoW snapshot.
     pub immutable_snap: bool,
@@ -229,6 +230,7 @@ pub enum MetaCommand {
         /// File name.
         name: String,
         /// Raw inline file bytes.
+        #[serde(with = "crate::b64::vec")]
         data: Vec<u8>,
         /// POSIX mode bits (used when creating a new inode).
         mode: u32,
@@ -373,6 +375,117 @@ pub enum MetaCommand {
         /// Digests successfully deleted from chunk servers.
         digests: Vec<ChunkDigest>,
     },
+}
+
+const RAFT_CMD_JSON: u8 = 0x00;
+const RAFT_CMD_PUT_INLINE_BIN: u8 = 0x01;
+
+impl MetaCommand {
+    /// Encodes a metadata command for Raft log replication, using a compact 1.0x binary
+    /// encoding for `PutInline` payloads and falling back to tagged JSON otherwise.
+    pub fn encode_raft_bytes(&self) -> FsResult<Vec<u8>> {
+        match self {
+            Self::PutInline {
+                parent,
+                name,
+                data,
+                mode,
+                now_ns,
+            } => {
+                let name_len = u32::try_from(name.len())
+                    .map_err(|_| FsError::InvalidArgument("name exceeds u32".into()))?;
+                let data_len = u32::try_from(data.len())
+                    .map_err(|_| FsError::InvalidArgument("inline payload exceeds u32".into()))?;
+                let mut out = Vec::with_capacity(29 + name.len() + data.len());
+                out.push(RAFT_CMD_PUT_INLINE_BIN);
+                out.extend_from_slice(&parent.to_le_bytes());
+                out.extend_from_slice(&mode.to_le_bytes());
+                out.extend_from_slice(&now_ns.to_le_bytes());
+                out.extend_from_slice(&name_len.to_le_bytes());
+                out.extend_from_slice(&data_len.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(data);
+                Ok(out)
+            }
+            other => {
+                let mut out = Vec::with_capacity(128);
+                out.push(RAFT_CMD_JSON);
+                serde_json::to_writer(&mut out, other).map_err(|e| FsError::Wire(e.to_string()))?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Decodes a Raft log entry produced by [`Self::encode_raft_bytes`] or legacy raw JSON.
+    pub fn decode_raft_bytes(bytes: &[u8]) -> FsResult<Self> {
+        let Some(&tag) = bytes.first() else {
+            return Err(FsError::Wire("empty MetaCommand payload".into()));
+        };
+        if tag == b'{' {
+            return serde_json::from_slice(bytes).map_err(|e| FsError::Wire(e.to_string()));
+        }
+        match tag {
+            RAFT_CMD_JSON => {
+                serde_json::from_slice(&bytes[1..]).map_err(|e| FsError::Wire(e.to_string()))
+            }
+            RAFT_CMD_PUT_INLINE_BIN => {
+                if bytes.len() < 29 {
+                    return Err(FsError::Wire("truncated binary PutInline command".into()));
+                }
+                let parent = u64::from_le_bytes(
+                    bytes[1..9]
+                        .try_into()
+                        .map_err(|_| FsError::Wire("bad parent".into()))?,
+                );
+                let mode = u32::from_le_bytes(
+                    bytes[9..13]
+                        .try_into()
+                        .map_err(|_| FsError::Wire("bad mode".into()))?,
+                );
+                let now_ns = u64::from_le_bytes(
+                    bytes[13..21]
+                        .try_into()
+                        .map_err(|_| FsError::Wire("bad now_ns".into()))?,
+                );
+                let name_len = u32::from_le_bytes(
+                    bytes[21..25]
+                        .try_into()
+                        .map_err(|_| FsError::Wire("bad name_len".into()))?,
+                ) as usize;
+                let data_len = u32::from_le_bytes(
+                    bytes[25..29]
+                        .try_into()
+                        .map_err(|_| FsError::Wire("bad data_len".into()))?,
+                ) as usize;
+
+                let name_end = 29usize
+                    .checked_add(name_len)
+                    .ok_or_else(|| FsError::Wire("name_len overflow".into()))?;
+                let data_end = name_end
+                    .checked_add(data_len)
+                    .ok_or_else(|| FsError::Wire("data_len overflow".into()))?;
+                if data_end != bytes.len() {
+                    return Err(FsError::Wire(
+                        "binary PutInline command length mismatch".into(),
+                    ));
+                }
+                let name = std::str::from_utf8(&bytes[29..name_end])
+                    .map_err(|e| FsError::Wire(e.to_string()))?
+                    .to_string();
+                let data = bytes[name_end..data_end].to_vec();
+                Ok(Self::PutInline {
+                    parent,
+                    name,
+                    data,
+                    mode,
+                    now_ns,
+                })
+            }
+            other => Err(FsError::Wire(format!(
+                "unknown MetaCommand encoding tag: {other}"
+            ))),
+        }
+    }
 }
 
 /// Result returned from applying a [`MetaCommand`].
@@ -544,6 +657,7 @@ pub enum MetaWireRequest {
     /// Query which metadata group owns `key`.
     ResolveGroup {
         /// Routing key bytes.
+        #[serde(with = "crate::b64::vec")]
         key: Vec<u8>,
     },
     /// Query current cluster leader info for `group_id`.

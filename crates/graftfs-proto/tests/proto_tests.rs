@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use graftfs_proto::codec::{lz4_compress_block, lz4_decompress_block};
 use graftfs_proto::{
-    ChunkWireRequest, Frame, FrameHeader, FsError, Opcode, StorageCodec, compress_adaptive,
-    decompress_with_codec, read_frame, write_frame,
+    ChunkWireRequest, Frame, FrameHeader, FsError, MetaCommand, Opcode, StorageCodec, b64,
+    compress_adaptive, decompress_with_codec, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -86,4 +86,38 @@ fn test_adaptive_lz4_compression_roundtrip_and_bounds_safety() {
         lz4_decompress_block(&bad, 1024),
         Err(FsError::CorruptData(_))
     ));
+}
+
+#[test]
+fn test_b64_and_meta_command_binary_codec_roundtrip() {
+    for len in [0usize, 1, 2, 3, 4, 17, 1023] {
+        let raw: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let encoded = b64::encode(&raw);
+        let decoded = b64::decode(&encoded).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    let put = MetaCommand::PutInline {
+        parent: 1,
+        name: "hello.bin".into(),
+        data: vec![0xFE; 4096],
+        mode: 0o644,
+        now_ns: 987_654_321,
+    };
+    let enc = put.encode_raft_bytes().unwrap();
+    assert!(enc.len() < 4135, "expected compact binary PutInline");
+    assert_eq!(MetaCommand::decode_raft_bytes(&enc).unwrap(), put);
+
+    let mk = MetaCommand::Mkdir {
+        parent: 1,
+        name: "docs".into(),
+        mode: 0o755,
+        now_ns: 42,
+    };
+    let enc_mk = mk.encode_raft_bytes().unwrap();
+    assert_eq!(MetaCommand::decode_raft_bytes(&enc_mk).unwrap(), mk);
+
+    // Legacy raw JSON fallback still decodes seamlessly.
+    let legacy = serde_json::to_vec(&mk).unwrap();
+    assert_eq!(MetaCommand::decode_raft_bytes(&legacy).unwrap(), mk);
 }

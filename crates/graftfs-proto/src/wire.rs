@@ -13,6 +13,7 @@ use crate::error::{FsError, FsResult};
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::io::IoSlice;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Fixed binary frame magic bytes.
@@ -199,15 +200,46 @@ impl Frame {
     }
 }
 
-/// Writes a [`Frame`] to an async stream and flushes.
+/// Writes a [`Frame`] to an async stream using vectored I/O (`writev`) and flushes.
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> FsResult<()> {
     let hdr = frame.header.to_bytes();
-    writer.write_all(&hdr).await?;
-    if !frame.meta.is_empty() {
-        writer.write_all(&frame.meta).await?;
-    }
-    if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload).await?;
+    let parts: [&[u8]; 3] = [&hdr, &frame.meta, &frame.payload];
+    let mut part_idx = 0usize;
+    let mut part_off = 0usize;
+    let mut iov = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+
+    while part_idx < parts.len() {
+        let mut iov_len = 0usize;
+        for (j, slice) in parts.iter().enumerate().skip(part_idx) {
+            let s = if j == part_idx {
+                &slice[part_off..]
+            } else {
+                slice
+            };
+            if !s.is_empty() {
+                iov[iov_len] = IoSlice::new(s);
+                iov_len += 1;
+            }
+        }
+        if iov_len == 0 {
+            break;
+        }
+        let n = writer.write_vectored(&iov[..iov_len]).await?;
+        if n == 0 {
+            return Err(FsError::Io("unexpected EOF during vectored write".into()));
+        }
+        let mut adv = n;
+        while adv > 0 && part_idx < parts.len() {
+            let rem = parts[part_idx].len() - part_off;
+            if adv < rem {
+                part_off += adv;
+                adv = 0;
+            } else {
+                adv -= rem;
+                part_idx += 1;
+                part_off = 0;
+            }
+        }
     }
     writer.flush().await?;
     Ok(())
